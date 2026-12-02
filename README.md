@@ -105,6 +105,37 @@ python -X utf8 tests/battery_log/run.py
 
 - **问题**　RTC 跨秒和同步超时影响休眠补时，电池 ADC 切换通道时有瞬态，亮灭屏切换会扰动气压采样。旧天气可能在时基回绕后被重新视为有效，Android 选固件时可能卡住界面。
 - **改动**　`watch_rtc` 与 `app_tickless` 使用稳定的 RTC 亚秒读数计算跨秒间隔，RTC 同步超时后重新进入有界恢复。电池 ADC 丢弃首帧并取三帧中值，低压复查纳入任务唤醒期限，气压计保留五分钟相位并单独重试待机写入。蓝牙模式移至 `APPS → Settings`，熄屏可继续导出电池日志，日志锁不可用时直接报错。过期天气等待新帧刷新。Android 保留合格海拔候选供超时回选，并在后台读取和校验 OTA BIN，界面可继续响应文件选择。
+- **代码对照**
+  - RTC 补时（`application/app_tickless.c` 的 `app_tickless_sleep()`）。旧版用日历秒数和亚秒读数拼成一分钟计数，跨秒读数不同步时可能得到错误差值。新版直接读取经稳定性检查的 SSR 亚秒相位，一轮休眠加恢复限定在一秒以内。
+
+    ~~~diff
+    -rtc_start = watch_rtc_get_counter();
+    -rtc_delta = (rtc_end + WATCH_RTC_COUNTER_MOD - rtc_start) % WATCH_RTC_COUNTER_MOD;
+    +rtc_start = watch_rtc_get_subsecond();
+    +rtc_delta = (rtc_end + WATCH_RTC_SUBSECOND_HZ - rtc_start) % WATCH_RTC_SUBSECOND_HZ;
+    ~~~
+
+  - 电池采样（`interface/battery_adc.c` 的 `battery_adc_read_channel()`）。旧版直接采用通道切换后的首个转换值，瞬态可能影响电量或低压判定。新版执行四次转换，丢弃第 0 帧，把第 3 帧限制在第 1、2 帧之间，得到后三帧的中值。
+
+    ~~~diff
+    -*raw = (uint16_t)HAL_ADC_GetValue(&hadc1);
+    +samples[i] = (uint16_t)HAL_ADC_GetValue(&hadc1);
+    +*raw = samples[3];
+    ~~~
+
+  - 天气有效期（`application/app_ui.c` 的 `refresh_weather()` 和 `application/app_weather.c` 的 `app_weather_is_fresh()`）。旧版每次用 32 位时间差重判，一轮完整回绕后可能把过期帧重新判为有效。新版在满一小时后清除有效标志，收到合法新帧时才置位。
+
+    ~~~diff
+    -if (weather.cached != 0 || lv_tick_elaps(weather.received_ms) >= 3600000)
+    +if (app_weather_is_fresh(lv_tick_get()) == 0)
+    ~~~
+
+  - Android 选 BIN（`tools/android-ota/src/dev/mangta/wave/OtaActivity.java`）。旧版在界面线程打开文件，文件提供方响应慢时页面会卡住。新版由后台线程读取并校验，主线程只接收当前仍有效的请求结果。
+
+    ~~~diff
+    -try (InputStream input = getContentResolver().openInputStream(uri);
+    +new Thread(() -> read_image(resolver, uri, request, activity), "ota-bin-reader").start();
+    ~~~
 - **验证结果**　推送前通过 battery_log、ble_service、clock、sensors、startup、tickless、ota、ui 共 8 套固件主机回归，以及 AltitudeFixSelectorTest、GgaAltitudeTest 两项 Java 测试。
 - **剩余问题**　该次推送未重跑 Keil，RTC 恢复、实测功耗、手机定位和 OTA 仍待实板联调。
 
@@ -112,6 +143,21 @@ python -X utf8 tests/battery_log/run.py
 
 - **问题**　静止熄屏仍持续轮询，磁校准和手机海拔候选筛选需要改进，STOP 恢复失败缺少现场信息。
 - **改动**　MPU6050 在静止熄屏后进入 20 Hz 运动检测（MOT），由 PB12 或最长 400 ms 的 RTC 定期唤醒推进。指南针采用 MAG2 椭球校准并保存至 EEPROM。连续三次原始电压不高于 3250 mV 后等待在途 EEPROM 写入收尾再软关机。新增 STOP 唤醒故障快照，增加合法手机校时后的 BLE 安静期，Android 海拔校准重新组织定位候选与 GGA 解析。
+- **代码对照**
+  - 静止熄屏（`application/app_task.c` 的 `app_sensor_task()`）。旧版后台 IMU 会继续每 25 ms 取帧。新版在满足静止、没有测量或保存等准入条件后切入 MOT，暂停常规取帧；PB12 检出运动可通知传感器任务，静止档的进度检查最长间隔为 400 ms。
+
+    ~~~diff
+    -imu_active = imu_continuous != 0 || imu_sample_pending != 0;
+    +imu_active = s_sensor_mot_sleeping == 0 && (imu_continuous != 0 || imu_sample_pending != 0);
+    ~~~
+
+  - 磁校准记录（`application/app_mag_store.c`）。旧 MAG1 保存三轴偏置和三轴比例。新版写 MAG2，记录椭球校准参数并保留 MAG1 读取兼容。
+
+    ~~~diff
+    -#define MAG_STORE_MAGIC        0x3147414D /* 小端字符MAG1 */
+    +#define MAG_STORE_MAGIC_V1     0x3147414D /* 小端字符MAG1 */
+    +#define MAG_STORE_MAGIC_V2     0x3247414D /* 小端字符MAG2 */
+    ~~~
 - **验证结果**　该次推送通过 10 套固件主机回归及 AltitudeFixSelectorTest、GgaAltitudeTest，核对升级工程文件路径列表一致。
 - **剩余问题**　该次推送未重跑 Keil。计步、抬腕、喂狗间隔、磁航向和手机海拔精度仍待实测。
 
@@ -119,6 +165,33 @@ python -X utf8 tests/battery_log/run.py
 
 - **问题**　海平面气压参考误差会影响当前海拔，旧电量曲线在 4.00 V 到 3.95 V 间由 83% 跳到 48%，休眠补时可能跨过任务到期点。
 - **改动**　手机通过 BLE 发送定位海拔，固件将已知高度与当时的手表实测气压配对，之后可离线计算相对高度，并拒绝过时的手机校准请求。电量改为 3.50 V 到 4.05 V 的全段线性估算，减少高电压区间的表显跳变。Tickless 将到期及超期节拍交给 FreeRTOS 逐拍处理，避免直接越过任务解阻塞点。
+- **代码对照**
+  - 电量节点（`application/app_battery.c` 的 `s_curve[]`）。4.00 V 降到 3.95 V 时，旧曲线的节点相差 35 个百分点，新曲线相差 9 个百分点。这里对比的是曲线节点的估算值。
+
+    ~~~diff
+    -{3900, 34}, {3950, 48}, {4000, 83}, {4050, 100}
+    +{3800, 55}, {3850, 64}, {3900, 73}, {3950, 82}, {4000, 91}, {4050, 100}
+    ~~~
+
+  - 任务到期补时（`application/app_tickless.c` 的 `app_tickless_sleep()`）。旧版实测休眠达到或超过任务到期点时，把 `complete_ticks` 截到到期前一拍，再挂起一次 SysTick。新版保留完整实测节拍，只把可直接跳过的部分放进 `step_ticks`，到期及其余超期节拍逐拍记入内核。
+
+    ~~~diff
+    -complete_ticks = expected_ticks - 1;
+    -SCB->ICSR = SCB_ICSR_PENDSTSET_Msk;
+    +step_ticks = expected_ticks - 1;
+    +for (; step_ticks < complete_ticks; ++step_ticks)
+     {
+    +    (void)xTaskIncrementTick();
+     }
+    ~~~
+
+  - 海拔锚点（`application/app_baro.c`）。旧版用已知海拔处的模型气压求固定气压偏移。新版保存校准当时的表端实测气压和已知海拔，后续按气压比计算相对高度。
+
+    ~~~diff
+    -s_pressure_correction_pa = reference_pressure_pa - (float)ppa;
+    +s_anchor_pressure_pa = ppa;
+    +s_anchor_altitude_m = s_calibration_altitude_m;
+    ~~~
 - **验证结果**　提交更新了气压、Tickless 和 Android 定位相关回归。该提交的独立运行结果未记录。
 - **剩余问题**　校准锚点只保留到重启，GNSS 正高精度、气压漂移和线性曲线对应的实际续航仍待实测。
 
@@ -126,6 +199,21 @@ python -X utf8 tests/battery_log/run.py
 
 - **问题**　SENSOR 软件 I2C 每轮反复切换引脚状态，电池页缺少曲线和当前工作点，磁力计安装朝向与表盘参考方向不一致。
 - **改动**　SENSOR 总线空闲保持开漏释放，减少引脚切换。ADC 按需开钟，STOP 前后管理 DWT，亮屏表盘闲置后放宽轮询节拍，熄屏心率无信号时提前关灯。电池页增加曲线和工作点，显示上限调整为 4.05 V。指南针同步映射 LSM303DLHC 的加速度和磁场，以表盘 12 点为航向基准。
+- **代码对照**
+  - SENSOR 软件 I2C（`common/my_i2c.c` 的 `my_i2c_wait_ack()`）。旧版在应答位把 SDA 改配为输入。新版保持开漏配置，只释放 SDA，让从机正常拉低产生 ACK，减少 GPIO 方向切换。
+
+    ~~~diff
+    -my_i2c_sda_dir(bus, 1); /* 释放 SDA 让从机拉低 */
+    +sda_hi(bus); /* 在应答位释放 SDA，让从机拉低。 */
+    ~~~
+
+  - 指南针倾斜补偿（`application/app_imu.c` 的 `app_imu_compass_service()`）。旧版把芯片坐标的加速度与已映射的磁场一起传给航向计算。新版先将两者映射到同一表盘坐标再计算。
+
+    ~~~diff
+    -heading_result = common_imu_compass_heading(&s_compass_accel, body, &heading);
+    +compass_map_accel(&s_compass_accel, &body_accel);
+    +heading_result = common_imu_compass_heading_with_limit(&body_accel, body, max_field_uT, &heading);
+    ~~~
 - **验证结果**　提交包含电池、传感器、UI 和 Tickless 的回归更新。该提交的独立运行结果未记录。
 - **剩余问题**　待机电流、I2C 波形、指南针四向指示和高压段放电锚点仍待实测。线性电量曲线见后续提交 `c64ef20`。
 
@@ -133,6 +221,12 @@ python -X utf8 tests/battery_log/run.py
 
 - **问题**　后续功耗与传感器优化需要可检出的基线。
 - **改动**　保存当时工作区的 84 MHz 普通 APP 和升级 APP、三程序 BLE/SPP OTA、版本 2 界面、传感器调度及日志。该快照为后续对照提供 Git 基线。
+- **基线对照**
+  - 后续可用这份快照对照优化前后的休眠补时实现。下例比较快照与最新功能提交的 `application/app_tickless.c`。
+
+    ~~~shell
+    git diff 90ddb01 a35a09a -- application/app_tickless.c
+    ~~~
 - **验证结果**　原有 2026-11-16 条目保留版本 2 的主机回归与 Keil 构建结果。快照提交没有独立的验证记录。
 - **剩余问题**　实板功耗、低压续航和完整手机 OTA 未在此快照单独验证。
 
@@ -140,6 +234,25 @@ python -X utf8 tests/battery_log/run.py
 
 - **问题**　应用公共头文件仍间接依赖芯片驱动，LCD 空闲检查依赖 DMA 句柄，串口回调和 ADC 错误路径的边界需要收紧。
 - **改动**　将 IMU、心率和温湿度的数据定义抽到 `common/`，保留原 EEPROM 数据布局。LCD 直接读取实际 DMA 通道状态，防止漏判。ADC 拒绝空输出指针，USART1 优先处理 OTA 接管回调。主机回归改用生产源码中的 STOP 查询和启动逻辑，减少测试副本与实际实现的偏差。
+- **代码对照**
+  - LCD STOP 判定（`interface/lcd.c` 的 `lcd_is_stop_idle()`）。旧版通过 HAL 的 SPI DMA 句柄访问 DMA 寄存器。新版直接查 SPI1 TX 对应的 DMA2 Stream2，判定时可直接读取通道的硬件状态。
+
+    ~~~diff
+    -(SPI1->SR & SPI_SR_BSY) == 0 && (hspi1.hdmatx->Instance->CR & DMA_SxCR_EN) == 0;
+    +(SPI1->SR & SPI_SR_BSY) == 0 && (DMA2_Stream2->CR & DMA_SxCR_EN) == 0;
+    ~~~
+
+  - ADC 参数校验（`interface/battery_adc.c` 的 `battery_adc_read_raw()`）。旧版转换成功后直接写 `*raw`。新版在启动 ADC 前拒绝空指针并返回 `HAL_ERROR`。
+
+    ~~~diff
+    -HAL_StatusTypeDef result = HAL_ADC_Start(&hadc1);
+    +HAL_StatusTypeDef result;
+    +if (raw == NULL)
+    +{
+    +    return HAL_ERROR;
+    +}
+    +result = HAL_ADC_Start(&hadc1);
+    ~~~
 - **验证结果**　提交内的[外设解耦说明](docs/peripheral-decoupling.md)记录了当时工作区的主机回归、四个 Keil 目标及两套 APP 的 MAP 和反汇编检查。
 - **剩余问题**　真实 BLE/SPP OTA、日志写入时的串口并发、STOP 唤醒和电流仍待实板测量。
 
@@ -147,6 +260,20 @@ python -X utf8 tests/battery_log/run.py
 
 - **问题**　应用直接依赖多处外设细节，Flash 布局、UART 升级接管和天气同步缺少统一入口。
 - **改动**　统一 Flash 分区定义、UART 升级接管与 SRAM 日志轮询，封装 STOP 空闲查询、ADC、按键与驱动延时，由传感器服务管理器件生命周期。拆分 BLE 服务及 UI 控件，增加手机气压参考和已知海拔校准，更新 Android 气压同步和 DEX 打包逻辑。
+- **代码对照**
+  - 传感器初始化（`application/app_task.c` 的 `app_sensor_task()`）。旧版任务直接调用 MPU6050 驱动并写诊断；新版把初始化和诊断交给 IMU 服务，传感器任务继续负责调用顺序。
+
+    ~~~diff
+    -app_diag_sensor_init(APP_DIAG_MPU, my_mpu6050_init());
+    +app_imu_init_hw();
+    ~~~
+
+  - STOP 判定（`application/app_tickless.c` 的 `app_tickless_stop_allowed()`）。旧版直接检查背光、SPI、DMA、蓝牙、串口和 ADC 寄存器；新版将各外设是否空闲交给对应模块，Tickless 汇总结果。下面摘录两版判定末行。
+
+    ~~~diff
+    -(ADC1->CR2 & ADC_CR2_ADON) == 0;
+    +lcd_is_stop_idle() != 0 && kt6368a_is_stop_idle() != 0 && battery_adc_is_stop_idle() != 0;
+    ~~~
 - **验证结果**　原提交说明记录 16 套固件主机回归通过，四个 Keil ARMCC5 目标均 0 错误、0 警告。SRAM 轮询段反汇编、Android 构建路由、权限、DEX 打包和 WeatherPressure 测试均完成检查。
 - **剩余问题**　当时未烧录，手机气压参考误差与实板收发时序仍待验证。
 
@@ -154,6 +281,16 @@ python -X utf8 tests/battery_log/run.py
 
 - **问题**　手机升级需要完成进入保底、切换传输和恢复日常连接，低功耗策略需与升级和传感器调度协调。
 - **改动**　Android 一键经 BLE 请求进入保底，切到 SPP 查询布局并发送 APP BIN，收到校验回执后恢复 BLE。保底同时开启 BLE 和 SPP，APP 日常保持 BLE。汇入 ECO 待机、心率定时及当时的 STOP 看门狗暂停与恢复策略。
+- **代码对照**
+  - Android 升级流程（`tools/android-ota/src/dev/mangta/wave/OtaActivity.java` 和 `OtaUpgrade.java`）。旧版由两个界面动作分别触发进入保底和选择 SPP 设备传输。新版由 `OtaUpgrade.run()` 串起 BLE 控制、等待保底 SPP、发送 BIN 和恢复日常连接。SPP 在旧版已用于传输，本次把手工操作接成一键流程。
+
+    ~~~diff
+    -OtaBridge.requestUpgrade();
+    +control.write(start, 0, start.length);
+    +OtaProtocol.awaitReboot(control, REBOOT_ACK_TIMEOUT_MS);
+    +link = awaitRecovery(actions);
+    +OtaProtocol.send(link, image, progress);
+    ~~~
 - **验证结果**　当时的[升级说明](docs/bootloader.md)记录了 Android 扩充 APK 及重新构建的保底、升级 APP BIN。该提交的独立回归结果未记录。
 - **剩余问题**　仅支持 BLE 的旧保底需先通过 SWD 更新，首次 SPP 可能需要系统配对，实际传输和掉电恢复仍需实板验证。
 
