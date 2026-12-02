@@ -6,8 +6,8 @@ static HAL_StatusTypeDef battery_adc_read_channel(uint32_t channel, uint32_t tim
 {
     ADC_ChannelConfTypeDef config = {0};
     HAL_StatusTypeDef result;
-    HAL_StatusTypeDef stop_result;
     volatile uint32_t delay;
+    uint16_t samples[4], low, high;
 
     config.Channel = channel;
     config.Rank = 1;
@@ -25,22 +25,48 @@ static HAL_StatusTypeDef battery_adc_read_channel(uint32_t channel, uint32_t tim
             __NOP();
         }
     }
-    result = HAL_ADC_Start(&hadc1);
-    if (result == HAL_OK)
+    /* 切换通道后丢弃首帧，再取三帧中值抑制单点尖峰。 */
+    for (uint8_t i = 0; i < 4; ++i)
     {
+        result = HAL_ADC_Start(&hadc1);
+        if (result != HAL_OK)
+        {
+            return result;
+        }
         /* ADC时钟10.5MHz、采样480周期，调用方提供有限轮询超时。 */
         result = HAL_ADC_PollForConversion(&hadc1, timeout_ms);
         if (result == HAL_OK)
         {
-            *raw = (uint16_t)HAL_ADC_GetValue(&hadc1);
+            samples[i] = (uint16_t)HAL_ADC_GetValue(&hadc1);
         }
-        stop_result = HAL_ADC_Stop(&hadc1);
-        if (result == HAL_OK)
+        HAL_StatusTypeDef stop_result = HAL_ADC_Stop(&hadc1);
+        if (result != HAL_OK)
         {
-            result = stop_result;
+            return result;
+        }
+        if (stop_result != HAL_OK)
+        {
+            return stop_result;
         }
     }
-    return result;
+
+    low = samples[1];
+    high = samples[2];
+    if (low > high)
+    {
+        low = samples[2];
+        high = samples[1];
+    }
+    *raw = samples[3];
+    if (*raw < low)
+    {
+        *raw = low;
+    }
+    else if (*raw > high)
+    {
+        *raw = high;
+    }
+    return HAL_OK;
 }
 
 HAL_StatusTypeDef battery_adc_read_raw(uint32_t timeout_ms, uint16_t *raw, uint32_t *vdda_mv)

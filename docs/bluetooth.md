@@ -1,4 +1,4 @@
-> 当前策略（2026-11-15）：默认ECO，Settings → Bluetooth向下滚动可切换`BLE: KEEP CONNECTED`与`BLE: ECO / SCREEN OFF`；模式只保存在RAM，重启恢复ECO，不写EEPROM。ECO熄屏后先完成当前日志导出、状态报告、OTA请求、UART收发和初始化；未收到合法手机校时消息时，等待1秒安静期后关闭模块及USART1，已收到时延长到30秒，给选BIN和开始升级留出时间。收发活动会刷新安静期，断电或接收错误会清除手机就绪标志；单纯BLE连接不算通信确认。亮屏复用原分步启动并需手机重新连接；关闭期间不能接收校时、天气或诊断。选择保连时普通APP与升级APP在屏幕明暗切换时保持BLE供电、USART1和解析残帧。SPORT始终关闭蓝牙。日常APP保持BLE开启、SPP关闭；独立保底同时开启BLE和SPP，供一键OTA在BLE控制后改用SPP发送BIN。升级结束跳入APP后由APP关闭SPP，手机重新连接BLE。实际功耗、计步/抬腕精度及唤醒时序仍需实板测量。
+> 当前策略（2026-12-01）：默认ECO，`APPS → Settings`（齿轮图标）首屏的蓝牙卡片显示当前模式 `ECO` 或 `KEEP ON`。点击 `KEEP BLE ON` 选择熄屏保连，点击 `SWITCH TO ECO` 恢复熄屏省电；模式只保存在RAM，重启恢复ECO，不写EEPROM。ECO熄屏后先完成当前日志导出、状态报告、OTA请求、UART收发和初始化；未收到合法手机校时消息时，等待1秒安静期后关闭模块及USART1，已收到时延长到30秒，给选BIN和开始升级留出时间。收发活动会刷新安静期，断电或接收错误会清除手机就绪标志；单纯BLE连接不算通信确认。亮屏复用原分步启动并需手机重新连接；关闭期间不能接收校时、天气或诊断。选择保连时普通APP与升级APP在屏幕明暗切换时保持BLE供电、USART1和解析残帧。SPORT始终关闭蓝牙。日常APP保持BLE开启、SPP关闭；独立保底同时开启BLE和SPP，供一键OTA在BLE控制后改用SPP发送BIN。升级结束跳入APP后由APP关闭SPP，手机重新连接BLE。实际功耗、计步/抬腕精度及唤醒时序仍需实板测量。
 
 # KT6368A 蓝牙驱动（APP日常仅BLE，保底OTA开启SPP）
 
@@ -72,7 +72,7 @@ KT6368A手册V2.0第9-10页说明：SPP地址是BLE地址最高字节加1，AT�
 
 ### 电压历史导出（2026-10-23）
 
-普通APP/升级APP可接收`BATLOG,STATUS\n`、`BATLOG,READ\n`、`BATLOG,STOP\n`、`BATLOG,CLEAR\n`。手机连接BLE并订阅FFF1 Notify后，以ASCII发送实际换行；命令不需要先校时。READ逐行回传开机编号、开机秒数和滤波mV电压，导出期间暂停心率调试波形并保持亮屏供电；普通熄屏不取消导出，运动模式/接收错误会取消导出。CLEAR明确清空整个电压历史并重启，EEPROM校准及上次开机时长不清除。完整字段及操作见[电压日志](battery-log.md)。
+普通APP/升级APP可接收`BATLOG,STATUS\n`、`BATLOG,READ\n`、`BATLOG,STOP\n`、`BATLOG,CLEAR\n`。手机连接BLE并订阅FFF1 Notify后，以ASCII发送实际换行；命令不需要先校时。READ逐行回传开机编号、开机秒数和滤波mV电压，导出期间暂停心率调试波形并保持蓝牙供电，按PA4手动熄屏后仍继续。可发送`BATLOG,STOP`主动结束，进入运动模式或发生接收错误也会结束导出。CLEAR明确清空整个电压历史并重启，EEPROM校准及上次开机时长不清除。完整字段及操作见[电压日志](battery-log.md)。
 
 ### 重启后的开机时间报告（2026-10-22）
 

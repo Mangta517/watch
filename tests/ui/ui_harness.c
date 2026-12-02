@@ -1352,33 +1352,63 @@ static void bluetooth_eco_tests(void)
     unsigned resets, enables, disables;
     uint32_t frames = app_clock_get_received_count();
     app_weather_struct before, after;
-    /* 默认ECO：亮屏仍供电，标签显示ECO/SCREEN OFF。 */
+    lv_area_t button;
+    uint32_t flushes;
+    /* 默认ECO：亮屏仍供电，设置页首屏直接显示状态和切换按钮。 */
     assert(host_ble_snapshot().eco != 0 && host_ble_snapshot().enabled != 0 && host_async_active == 0);
     host_previous_valid = host_heart_samples_count = host_log_busy = 0;
     host_bt_pending = host_rtc_pending = 0;
     host_wake = GPIO_PIN_RESET;
-    create_page(PAGE_BLUETOOTH, 0, 0);
+    create_page(PAGE_DISPLAY, 0, 0);
     advance(220);
-    assert(strcmp(lv_label_get_text(s_view.bluetooth.power_label), "BLE: ECO / SCREEN OFF") == 0);
-    lv_obj_scroll_to_view(lv_obj_get_parent(s_view.bluetooth.power_label), LV_ANIM_OFF);
-    advance(30);
+    assert(lv_obj_get_scroll_y(s_body) == 0);
+    assert_in_body(s_view.display.ble_power_button);
+    assert_in_body(s_view.display.ble_status);
+    assert(strcmp(lv_label_get_text(s_view.display.ble_status), "ECO") == 0);
+    assert(lv_obj_get_style_text_color(s_view.display.ble_status, LV_PART_MAIN).full == lv_color_hex(UI_MUTED).full);
+    assert(strcmp(lv_label_get_text(s_view.display.ble_power_label), "KEEP BLE ON") == 0);
+    assert(lv_obj_get_style_bg_color(s_view.display.ble_power_button, LV_PART_MAIN).full == lv_color_hex(UI_BORDER).full);
+    assert(lv_obj_get_style_border_color(s_view.display.ble_power_button, LV_PART_MAIN).full == lv_color_hex(UI_BORDER_STRONG).full);
     screenshot("bluetooth_eco_default");
-    /* 手动切回KEEP CONNECTED：熄屏并超过安静期仍保持供电，不随屏幕断电。 */
-    tap_object(lv_obj_get_parent(s_view.bluetooth.power_label));
+
+    lv_obj_get_coords(s_view.display.ble_power_button, &button);
+    host_point.x = (button.x1 + button.x2) / 2;
+    host_point.y = (button.y1 + button.y2) / 2;
+    host_touch = LV_INDEV_STATE_PRESSED;
+    advance(40);
+    assert(host_ble_snapshot().eco != 0);
+    assert(lv_obj_get_style_bg_color(s_view.display.ble_power_button, LV_PART_MAIN).full == lv_color_hex(UI_BORDER_STRONG).full);
+    host_touch = LV_INDEV_STATE_RELEASED;
+    advance(230);
     assert(host_ble_snapshot().eco == 0 && host_bt_powered != 0);
-    assert(strcmp(lv_label_get_text(s_view.bluetooth.power_label), "BLE: KEEP CONNECTED") == 0);
+    assert(strcmp(lv_label_get_text(s_view.display.ble_status), "KEEP ON") == 0);
+    assert(lv_obj_get_style_text_color(s_view.display.ble_status, LV_PART_MAIN).full == lv_color_hex(UI_BATTERY_GREEN).full);
+    assert(strcmp(lv_label_get_text(s_view.display.ble_power_label), "SWITCH TO ECO") == 0);
+    assert(lv_obj_get_style_bg_color(s_view.display.ble_power_button, LV_PART_MAIN).full == lv_color_hex(0x143B33).full);
+    assert(lv_obj_get_style_border_color(s_view.display.ble_power_button, LV_PART_MAIN).full == lv_color_hex(UI_BATTERY_GREEN).full);
+    screenshot("bluetooth_keep_connected");
+    flushes = host_flush_calls;
+    advance(500);
+    assert(host_flush_calls == flushes);
+
+    /* 从按钮内右滑返回也不能误切ECO，重新打开设置页后仍显示保连。 */
+    drag(button.x1 + 40, (button.y1 + button.y2) / 2, 120, 0);
+    assert(s_page == PAGE_SETTINGS && host_ble_snapshot().eco == 0);
+    open_feature(PAGE_DISPLAY);
+    assert(strcmp(lv_label_get_text(s_view.display.ble_status), "KEEP ON") == 0);
+
+    /* 保连时熄屏超过安静期仍保持供电。 */
     set_screen_on(0);
     host_tick += 2 * 1000;
     App_UI_ServiceSleeping();
     assert(host_bt_powered != 0 && host_ble_snapshot().enabled != 0); /* 保连不熄屏断电 */
     set_screen_on(1);
     advance(120);
-    lv_obj_scroll_to_view(lv_obj_get_parent(s_view.bluetooth.power_label), LV_ANIM_OFF);
-    advance(30);
     /* 再切回ECO，进入下面的安全关电/重连与安静期验证。 */
-    tap_object(lv_obj_get_parent(s_view.bluetooth.power_label));
+    tap_object(s_view.display.ble_power_button);
     assert(host_ble_snapshot().eco != 0 && host_bt_powered != 0);
-    assert(strcmp(lv_label_get_text(s_view.bluetooth.power_label), "BLE: ECO / SCREEN OFF") == 0);
+    assert(strcmp(lv_label_get_text(s_view.display.ble_status), "ECO") == 0);
+    assert(strcmp(lv_label_get_text(s_view.display.ble_power_label), "KEEP BLE ON") == 0);
     screenshot("bluetooth_eco");
     resets = host_log_reset;
     disables = host_bt_disable_calls;
@@ -2559,7 +2589,7 @@ int main(int argc, char **argv)
     open_feature(PAGE_DISPLAY);
     screenshot("display");
     /* Slider is isolated from page navigation. */
-    drag(77, 129, 85, 0);
+    drag(77, 109, 85, 0);
     assert(s_page == PAGE_DISPLAY && host_light > 30 && s_history_count == 2);
     /* SW2 消抖、按住不重复、亮度恢复，以及熄屏期间禁止触摸和返回操作。 */
     {
@@ -2591,7 +2621,7 @@ int main(int argc, char **argv)
         host_wake = GPIO_PIN_RESET;
         advance(60);
         assert(!s_screen_on && host_light == 0);
-        drag(77, 129, 85, 0);
+        drag(77, 109, 85, 0);
         drag(60, 140, 120, 0);
         key_back();
         assert(!s_screen_on && host_light == 0 && s_brightness == saved_brightness);

@@ -106,6 +106,9 @@ static unsigned background_recovery_steps, mag_recovery_steps, baro_recovery_ste
 static unsigned int task_count, fail_task;
 static uint8_t fail_devices, displayed, frame, rtc_done, ble_done, sensor_ran;
 static uint8_t late_lse, calendar_recovered;
+static uint8_t rtc_runtime_recovery, rtc_runtime_phase, battery_deadline_test;
+static uint32_t rtc_boot_expected_ms;
+static uint32_t battery_attempt_ms, battery_first_low_ms;
 static unsigned int hardware_count, service_count, battery_samples;
 static unsigned int cal_begins, restores, saves, sensor_rounds, recovery_steps;
 static unsigned int baro_calls;
@@ -122,6 +125,8 @@ static uint32_t environment_aht_window_ms, environment_baro_window_ms;
 static unsigned environment_reads, environment_history, environment_aht_windows, environment_mode_windows;
 static uint8_t environment_sleep_retry_test;
 static unsigned environment_standby_writes, environment_retry_writes;
+static uint32_t mot_baro_first_nack_ms, mot_baro_last_nack_ms;
+static unsigned mot_baro_nacks;
 static uint8_t reference_recovery_test, reference_enabled;
 static unsigned reference_samples, reference_full_samples, reference_recovery_steps;
 static uint32_t reference_ready_ms, reference_first_full_ms;
@@ -611,7 +616,11 @@ uint32_t ulTaskNotifyTake(BaseType_t clear, TickType_t wait)
         assert(mot_armed && mot_samples == mot_samples_at_entry && sleep_heart_starts == 0 && sleep_cycle_ms == mot_heart_cycle_ms);
         ++mot_waits;
         assert(lvgl_notifications >= mot_waits);
-        if (mot_waits <= 3 || mot_test == MOT_TEST_COMPASS_OFFLINE)
+        if (mot_test == MOT_TEST_POLL && (mot_waits == 3 || mot_waits == 4))
+        {
+            assert(wait == 200);
+        }
+        else if (mot_waits <= 3 || mot_test == MOT_TEST_COMPASS_OFFLINE)
         {
             assert(wait == 400);
         }
@@ -619,7 +628,11 @@ uint32_t ulTaskNotifyTake(BaseType_t clear, TickType_t wait)
         {
             assert(wait <= 100 && baro_calls == 1);
         }
-        if ((mot_waits == 3 && mot_test <= MOT_TEST_SPORT) || (mot_test == MOT_TEST_BARO && baro_calls == 2))
+        if (mot_test == MOT_TEST_BARO && mot_baro_nacks != 0)
+        {
+            assert(wait <= 400 && wait > 25);
+        }
+        if ((mot_waits == 3 && mot_test <= MOT_TEST_SPORT) || (mot_test == MOT_TEST_BARO && mot_baro_nacks == 4))
         {
             run_ms = 37;
             if (mot_test == MOT_TEST_IRQ || mot_test == MOT_TEST_BARO)
@@ -801,6 +814,13 @@ void vTaskDelay(TickType_t ticks)
     }
     if (rtc_done && ble_done)
     {
+        if (rtc_runtime_recovery != 0 && rtc_runtime_phase < 2)
+        {
+            assert(milestones[APP_BOOT_RTC_END_MS] == rtc_boot_expected_ms);
+            assert(milestones[APP_BOOT_RTC_RESULT] == HAL_OK);
+            ++rtc_runtime_phase;
+            return;
+        }
         if (late_lse != 0 && (uint32_t)(tick - rtc_begin_tick) < 6010)
         {
             assert(milestones[APP_BOOT_RTC_RESULT] == HAL_TIMEOUT);
@@ -832,6 +852,20 @@ void vTaskDelay(TickType_t ticks)
 }
 void vTaskDelayUntil(TickType_t *last, TickType_t ticks)
 {
+    if (battery_deadline_test != 0)
+    {
+        assert(!s_sensor_mot_sleeping && battery_sleep_mode != 0 && ticks > 0 && ticks <= 25);
+        assert(sensor_elapsed_ms < 3100);
+        if (battery_samples == 4)
+        {
+            assert(battery_attempt_ms - battery_first_low_ms == 2000);
+            longjmp(sensor_stop, 1);
+        }
+        sensor_elapsed_ms += ticks;
+        *last += ticks;
+        tick = *last;
+        return;
+    }
     if (mot_test != 0)
     {
         assert(!s_sensor_mot_sleeping && (uint32_t)(tick - watchdog_last_falling_ms) < 900);
@@ -1427,12 +1461,21 @@ uint8_t watch_rtc_init_is_pending(void)
 }
 HAL_StatusTypeDef watch_rtc_init_service(void)
 {
-    if ((uint32_t)(tick - rtc_begin_tick) < 5000U)
+    uint32_t ready_ms = 5000;
+    if (rtc_runtime_recovery != 0)
+    {
+        ready_ms = 120;
+    }
+    if ((uint32_t)(tick - rtc_begin_tick) < ready_ms)
     {
         return HAL_BUSY;
     }
+    if (rtc_runtime_recovery != 0 && rtc_done == 0)
+    {
+        rtc_boot_expected_ms = tick;
+    }
     rtc_done = 1;
-    if (fail_devices || (late_lse != 0 && (uint32_t)(tick - rtc_begin_tick) < 6000))
+    if (fail_devices || rtc_runtime_phase == 1 || (late_lse != 0 && (uint32_t)(tick - rtc_begin_tick) < 6000))
     {
         return HAL_TIMEOUT;
     }
@@ -1527,6 +1570,10 @@ uint8_t watch_rtc_is_synced(void)
     if (late_lse != 0)
     {
         return (uint32_t)(tick - rtc_begin_tick) >= 6000;
+    }
+    if (rtc_runtime_phase == 1)
+    {
+        return 0;
     }
     return rtc_done;
 }
@@ -1735,6 +1782,20 @@ uint8_t app_imu_is_calibrating(void)
 uint8_t spl006_set_sleep(uint8_t sleeping)
 {
     assert(sleeping <= 1U);
+    if (mot_test == MOT_TEST_BARO && s_sensor_mot_sleeping != 0 && sleeping != 0)
+    {
+        if (mot_baro_nacks == 0)
+        {
+            mot_baro_first_nack_ms = tick;
+        }
+        else
+        {
+            assert((uint32_t)(tick - mot_baro_last_nack_ms) >= 400);
+        }
+        ++mot_baro_nacks;
+        mot_baro_last_nack_ms = tick;
+        return 1;
+    }
     if (environment_test != 0)
     {
         if (sleeping != 0)
@@ -1798,8 +1859,50 @@ void app_battery_set_sleep_mode(uint8_t sleeping)
     assert(sleeping <= 1);
     battery_sleep_mode = sleeping;
 }
+uint32_t app_battery_low_wait_ms(uint32_t now_ms)
+{
+    if (mot_test == MOT_TEST_POLL && s_sensor_mot_sleeping != 0 && now_ms - mot_enter_ms < 1000)
+    {
+        return 1000 - (now_ms - mot_enter_ms);
+    }
+    if (battery_deadline_test != 0 && battery_samples >= 2)
+    {
+        return app_battery_wait_ms(now_ms);
+    }
+    return UINT32_MAX;
+}
+uint32_t app_battery_wait_ms(uint32_t now_ms)
+{
+    uint32_t elapsed_ms = now_ms - battery_attempt_ms;
+    if (elapsed_ms >= APP_BATTERY_PERIOD_MS)
+    {
+        return 0;
+    }
+    return APP_BATTERY_PERIOD_MS - elapsed_ms;
+}
 void app_battery_service(void)
 {
+    battery_attempt_ms = tick;
+    if (battery_deadline_test != 0)
+    {
+        if (battery_samples == 1)
+        {
+            /* 模拟首个低压转换在外层节拍之后2ms才发起。 */
+            tick += 2;
+            battery_attempt_ms = battery_first_low_ms = tick;
+        }
+        else if (battery_samples >= 2)
+        {
+            assert(battery_attempt_ms - battery_first_low_ms == (battery_samples - 1) * 1000);
+        }
+        ++battery_samples;
+        return;
+    }
+    if (mot_test != 0)
+    {
+        ++battery_samples;
+        return;
+    }
     if (environment_test != 0)
     {
         ++battery_samples;
@@ -2030,7 +2133,7 @@ uint8_t App_IMU_Service(uint8_t read_mag)
         }
         if (sleep_heart_mode != 0 && mock_imu_period == 25)
         {
-            if (sleep_pose_seen != 0 && sleep_recovery_test == 0)
+            if (sleep_pose_seen != 0 && sleep_recovery_test == 0 && battery_deadline_test == 0)
             {
                 assert(sensor_elapsed_ms - sleep_pose_ms >= 25);
                 if (sleep_stationary_test != 0)
@@ -2360,6 +2463,8 @@ int main(int argc, char **argv)
         if (mot_test == MOT_TEST_BARO)
         {
             assert(baro_calls == 2 && mot_health_checks == 4);
+            assert((uint32_t)(mot_baro_last_nack_ms - mot_baro_first_nack_ms) >= 1200);
+            puts("PASS: continuous barometer standby NACKs use 400ms spacing in MOT.");
         }
         else
         {
@@ -2378,6 +2483,20 @@ int main(int argc, char **argv)
         return 0;
     }
     int result;
+    if (argc > 1 && strcmp(argv[1], "battery_sleep_deadline") == 0)
+    {
+        battery_deadline_test = sleep_test = displayed = 1;
+        tick = UINT32_MAX - 1500;
+        app_watchdog_begin();
+        frame = 1;
+        app_task_set_power_state(1, 0, 1, 0);
+        if (setjmp(sensor_stop) == 0)
+        {
+            app_sensor_task(NULL);
+        }
+        puts("PASS: non-MOT screen-off battery confirmations use both 1000ms ADC deadlines after a 2ms offset and tick wrap.");
+        return 0;
+    }
     if (argc > 1 && strncmp(argv[1], "mpu_cooldown", 12) == 0)
     {
         mpu_cooldown_test = sleep_test = displayed = 1;
@@ -2769,6 +2888,7 @@ int main(int argc, char **argv)
         first_frame_deadline = strcmp(argv[1], "first_frame_deadline") == 0;
         fail_devices = strcmp(argv[1], "devices_failed") == 0;
         late_lse = strcmp(argv[1], "late_lse") == 0;
+        rtc_runtime_recovery = strcmp(argv[1], "rtc_runtime_recovery") == 0;
         power_profile = strncmp(argv[1], "power_", 6) == 0;
         heart_enabled = strcmp(argv[1], "power_heart") == 0 || strcmp(argv[1], "power_heart_calibration") == 0;
         restored_mode = strcmp(argv[1], "restored") == 0 || strcmp(argv[1], "manual_cal") == 0 ||
@@ -2861,6 +2981,14 @@ int main(int argc, char **argv)
         assert(milestones[APP_BOOT_RTC_END_MS] >= milestones[APP_BOOT_FIRST_FRAME_MS] + 5000U);
         assert(milestones[APP_BOOT_RTC_END_MS] <= milestones[APP_BOOT_FIRST_FRAME_MS] + 5020U);
         printf("Power policy %s: dynamic sensor period, idle touch/display period and continuing RTC startup: PASS\n", argv[1]);
+        return 0;
+    }
+    if (rtc_runtime_recovery != 0)
+    {
+        assert(result == 1 && frame && rtc_runtime_phase == 2);
+        assert(milestones[APP_BOOT_RTC_END_MS] == rtc_boot_expected_ms);
+        assert(milestones[APP_BOOT_RTC_RESULT] == HAL_OK);
+        puts("PASS: RTC runtime recovery preserves the first successful boot diagnosis.");
         return 0;
     }
     assert(result == 1 && frame && service_count > 450);

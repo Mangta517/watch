@@ -209,6 +209,9 @@ typedef struct
     struct
     {
         lv_obj_t *brightness;
+        lv_obj_t *ble_status;
+        lv_obj_t *ble_power_button;
+        lv_obj_t *ble_power_label;
     } display;
     struct
     {
@@ -218,7 +221,6 @@ typedef struct
         lv_obj_t *clock_status;
         lv_obj_t *log;
         lv_obj_t *log_box;
-        lv_obj_t *power_label;
         uint32_t log_revision;
         uint8_t log_loaded;
     } bluetooth;
@@ -275,6 +277,7 @@ static void ui_timer_cb(lv_timer_t *timer);
 static void refresh_data(void);
 static void create_page(ui_page_t page, lv_coord_t scroll_y, uint8_t back);
 static void refresh_bluetooth(void);
+static void refresh_display(void);
 static void refresh_battery(void);
 static void refresh_steps(void);
 
@@ -1904,7 +1907,7 @@ static void bluetooth_send_test_cb(lv_event_t *event)
     refresh_bluetooth();
 }
 
-/* ECO/保连选择交给服务维护，页面只刷新策略与供电快照。 */
+/* ECO/保连选择交给服务维护，设置页只刷新策略与供电快照。 */
 static void bluetooth_power_cb(lv_event_t *event)
 {
     app_ble_snapshot_struct snapshot;
@@ -1916,7 +1919,7 @@ static void bluetooth_power_cb(lv_event_t *event)
     app_ble_get_snapshot(&snapshot);
     app_ble_set_eco(snapshot.eco == 0);
     app_ble_update_power(s_screen_on, s_sport_mode, 0);
-    refresh_bluetooth();
+    refresh_display();
 }
 
 static void bluetooth_page(void)
@@ -1977,18 +1980,6 @@ static void bluetooth_page(void)
     lv_obj_set_style_text_line_space(s_view.bluetooth.log, 3, 0);
     /* 日志框下方建校时状态标签，初值提示发送HH:MM:SS。 */
     s_view.bluetooth.clock_status = ui_label(s_body, "Send HH:MM:SS to set time", 4, 200, &lv_font_montserrat_10, UI_MUTED);
-    /* 建圆角212x36的BLE电源策略按钮底框。 */
-    button = ui_card(s_body, 0, 228, 212, 36, UI_CARD_ALT, 0, 12);
-    /* 按钮内写BLE: KEEP CONNECTED并居中。 */
-    s_view.bluetooth.power_label = ui_label(button, "BLE: KEEP CONNECTED", 0, 0, &lv_font_montserrat_10, UI_TEXT);
-    lv_obj_center(s_view.bluetooth.power_label);
-    /* 文字不接收点击，点击落到按钮底框，切换ECO/常连。 */
-    lv_obj_clear_flag(s_view.bluetooth.power_label, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(button, bluetooth_power_cb, LV_EVENT_CLICKED, NULL);
-    /* 两条ECO模式说明。 */
-    ui_note(s_body, "ECO disconnects after screen off.", 274);
-    ui_note(s_body, "Wake to reconnect. Resets on reboot.", 292);
     /* 页面重建后强制刷新一次日志内容。 */
     s_view.bluetooth.log_loaded = 0;
 }
@@ -2036,15 +2027,6 @@ static void refresh_bluetooth(void)
     }
     /* 写入状态文字并应用颜色。 */
     ui_set_label_text(s_view.bluetooth.status, text);
-    /* ECO开关打开时按钮显示熄屏断开，否则显示保持连接。 */
-    if (snapshot.eco != 0)
-    {
-        ui_set_label_text(s_view.bluetooth.power_label, "BLE: ECO / SCREEN OFF");
-    }
-    else
-    {
-        ui_set_label_text(s_view.bluetooth.power_label, "BLE: KEEP CONNECTED");
-    }
     ui_set_text_color(s_view.bluetooth.status, color);
     /* 刷新RX字节计数和最近一次TX结果。 */
     ui_set_label_text_fmt(s_view.bluetooth.count, "RX %lu B", (unsigned long)snapshot.rx_bytes);
@@ -2395,30 +2377,55 @@ static void refresh_heart(void)
     }
 }
 
-/* 显示设置页：建亮度卡片，用滑条调整背光亮度，并在卡片下方显示重启后恢复的说明。 */
+static void refresh_display(void)
+{
+    app_ble_snapshot_struct snapshot;
+    if (s_view.display.ble_power_button == NULL)
+    {
+        return;
+    }
+    app_ble_get_snapshot(&snapshot);
+    /* 状态胶囊显示当前策略，按钮文案显示点击后将切换的策略。 */
+    if (snapshot.eco != 0)
+    {
+        lv_obj_clear_state(s_view.display.ble_power_button, LV_STATE_CHECKED);
+        ui_set_label_text(s_view.display.ble_status, "ECO");
+        ui_set_text_color(s_view.display.ble_status, UI_MUTED);
+        ui_set_label_text(s_view.display.ble_power_label, "KEEP BLE ON");
+    }
+    else
+    {
+        lv_obj_add_state(s_view.display.ble_power_button, LV_STATE_CHECKED);
+        ui_set_label_text(s_view.display.ble_status, "KEEP ON");
+        ui_set_text_color(s_view.display.ble_status, UI_BATTERY_GREEN);
+        ui_set_label_text(s_view.display.ble_power_label, "SWITCH TO ECO");
+    }
+}
+
+/* 综合设置页：首屏同屏放置背光亮度卡片与蓝牙ECO/常连开关卡片。 */
 static void display_page(void)
 {
-    /* 亮度设置卡片，位于内容区顶部，尺寸212x160像素。 */
-    lv_obj_t *obj = ui_card(s_body, 0, 4, 212, 160, UI_CARD_SOFT, 0, 16);
-    /* 亮度滑条句柄，创建后逐项设置位置、范围与各部分样式。 */
+    /* 亮度设置卡片，位于内容区顶部，尺寸212x98像素。 */
+    lv_obj_t *obj = ui_card(s_body, 0, 2, 212, 98, UI_CARD_SOFT, 0, 16);
     lv_obj_t *slider;
+    lv_obj_t *button;
     /* 卡片左上角写蓝色DISPLAY标题。 */
-    ui_label(obj, "DISPLAY", 14, 14, &lv_font_montserrat_10, UI_BLUE);
+    ui_label(obj, "DISPLAY", 14, 10, &lv_font_montserrat_10, UI_BLUE);
     /* 标题下方写Brightness说明文字。 */
-    ui_label(obj, "Brightness", 14, 38, &lv_font_montserrat_14, UI_TEXT);
+    ui_label(obj, "Brightness", 14, 28, &lv_font_montserrat_14, UI_TEXT);
     /* 卡片右侧建亮度百分比标签，初值空串，由下一行填入。 */
-    s_view.display.brightness = ui_label(obj, "", 120, 29, &lv_font_montserrat_30, UI_TEXT);
+    s_view.display.brightness = ui_label(obj, "", 120, 18, &lv_font_montserrat_30, UI_TEXT);
     lv_obj_set_width(s_view.display.brightness, 60);
     lv_obj_set_style_text_align(s_view.display.brightness, LV_TEXT_ALIGN_RIGHT, 0);
-    ui_label(obj, "%", 184, 42, &lv_font_montserrat_14, UI_MUTED);
+    ui_label(obj, "%", 184, 31, &lv_font_montserrat_14, UI_MUTED);
     /* 按当前亮度s_brightness显示数值，只读显示，不在这里改背光。 */
     ui_set_label_text_fmt(s_view.display.brightness, "%d", (int)s_brightness);
     /* 在卡片内创建亮度滑条。 */
     slider = lv_slider_create(obj);
     /* 清掉默认主题样式，轨道、指示器和旋钮全部由下面逐项指定。 */
     lv_obj_remove_style_all(slider);
-    /* 滑条相对卡片定位到(24,76)。 */
-    lv_obj_set_pos(slider, 24, 76);
+    /* 滑条相对卡片定位到(24,58)。 */
+    lv_obj_set_pos(slider, 24, 58);
     /* 滑条尺寸164x22像素。 */
     lv_obj_set_size(slider, 164, 22);
     /* 值域限定为UI_MIN_BRIGHTNESS..100，与亮度百分比一致。 */
@@ -2445,18 +2452,33 @@ static void display_page(void)
     lv_obj_set_style_radius(slider, LV_RADIUS_CIRCLE, LV_PART_KNOB);
     /* 旋钮四周设2像素内边距。 */
     lv_obj_set_style_pad_all(slider, 2, LV_PART_KNOB);
-    /* 把可点击范围向外扩16像素，细轨道也容易按住拖动。 */
-    lv_obj_set_ext_click_area(slider, 16);
+    /* 把可点击范围向外扩12像素，便于拖动且不侵占下方蓝牙卡片。 */
+    lv_obj_set_ext_click_area(slider, 12);
     /* A brightness adjustment must not navigate to another page. */
     /* 两个标志分别阻止手势冒泡到页面、阻止滑条自身滚动。 */
     lv_obj_clear_flag(slider, LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_SCROLLABLE);
     /* 值变化事件绑定brightness_cb，由它保存新亮度并立即控制背光。 */
     lv_obj_add_event_cb(slider, brightness_cb, LV_EVENT_VALUE_CHANGED, NULL);
-    /* 卡片下方加灰色说明：亮度设置只在本次运行内有效，重启后恢复。 */
-    slider = ui_panel(obj, 8, 116, 196, 34, UI_CARD_ALT);
-    lv_obj_set_style_radius(slider, 12, 0);
-    obj = ui_label(slider, "Resets to 35% after restart", 0, 0, &lv_font_montserrat_10, UI_MUTED);
-    lv_obj_center(obj);
+
+    /* 下半区建蓝牙供电策略卡片，完整落在首屏218px内容区内。 */
+    obj = ui_card(s_body, 0, 106, 212, 108, UI_CARD_SOFT, 0, 16);
+    ui_label(obj, "BLUETOOTH", 14, 10, &lv_font_montserrat_10, UI_BLUE);
+    s_view.display.ble_status = ui_badge(obj, "ECO", 132, 4, UI_MUTED);
+    lv_obj_set_width(s_view.display.ble_status, 68);
+    lv_obj_set_style_text_align(s_view.display.ble_status, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    button = ui_card(obj, 10, 28, 192, 36, UI_BORDER, UI_BORDER_STRONG, LV_RADIUS_CIRCLE);
+    s_view.display.ble_power_button = button;
+    lv_obj_set_style_bg_color(button, lv_color_hex(UI_BORDER_STRONG), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(button, lv_color_hex(0x143B33), LV_STATE_CHECKED);
+    lv_obj_set_style_border_color(button, lv_color_hex(UI_BATTERY_GREEN), LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(button, lv_color_hex(0x1D5245), LV_STATE_CHECKED | LV_STATE_PRESSED);
+    s_view.display.ble_power_label = ui_label(button, "KEEP BLE ON", 0, 0, &lv_font_montserrat_14, UI_TEXT);
+    lv_obj_center(s_view.display.ble_power_label);
+    lv_obj_clear_flag(s_view.display.ble_power_label, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(button, bluetooth_power_cb, LV_EVENT_CLICKED, NULL);
+    ui_label(obj, "ECO disconnects after screen off.", 12, 72, &lv_font_montserrat_10, UI_MUTED);
+    ui_label(obj, "Brightness & BLE reset on reboot.", 12, 87, &lv_font_montserrat_10, UI_MUTED);
 }
 
 static const char *humidity_comfort_text(int32_t rh_percent)
@@ -2743,7 +2765,7 @@ static void settings_page(void)
     static const ui_page_t destinations[] = {PAGE_HEART, PAGE_MOTION, PAGE_ENVIRONMENT, PAGE_AHT21,
                                              PAGE_WEATHER, PAGE_BLUETOOTH, PAGE_DISPLAY, PAGE_SPORT, PAGE_BATTERY};
     /* 卡片显示名称，顺序与destinations一致。 */
-    static const char *const titles[] = {"Heart rate", "Motion", "Barometer", "Climate", "Weather", "Bluetooth", "Display", "Sport mode", "Battery"};
+    static const char *const titles[] = {"Heart rate", "Motion", "Barometer", "Climate", "Weather", "Bluetooth", "Settings", "Sport mode", "Battery"};
     /* 卡片图标，使用LVGL内置符号字体。 */
     static const char *const icons[] = {"", "", "", "",
                                         "", LV_SYMBOL_BLUETOOTH, LV_SYMBOL_SETTINGS, LV_SYMBOL_PLAY, ""};
@@ -2825,7 +2847,7 @@ static const ui_page_descriptor_struct s_pages[PAGE_COUNT] =
     [PAGE_WATCH] = {"WATCH", watch_page, refresh_clock},
     [PAGE_SETTINGS] = {"APPS", settings_page, NULL},
     [PAGE_BLUETOOTH] = {"BLUETOOTH", bluetooth_page, refresh_bluetooth},
-    [PAGE_DISPLAY] = {"DISPLAY", display_page, NULL},
+    [PAGE_DISPLAY] = {"SETTINGS", display_page, refresh_display},
     [PAGE_HEART] = {"HEART RATE", heart_window, refresh_heart},
     [PAGE_MOTION] = {"COMPASS", imu_page, refresh_motion},
     [PAGE_ENVIRONMENT] = {"BAROMETER", baro_page, refresh_baro},
@@ -3341,6 +3363,11 @@ static void refresh_weather(void)
             ui_set_label_text_fmt(s_view.weather.label, "%s%ld.%ldC / RH %u%%\nCACHED / UPDATE VIA BLE", sign,
                                (long)(magnitude / 10), (long)(magnitude % 10), (unsigned)weather.humidity_rh);
         }
+        else if (app_weather_is_fresh(lv_tick_get()) == 0 && lv_tick_elaps(weather.received_ms) < 3600000)
+        {
+            ui_set_label_text_fmt(s_view.weather.label, "%s%ld.%ldC / RH %u%%\nSTALE / UPDATE VIA BLE", sign,
+                                  (long)(magnitude / 10), (long)(magnitude % 10), (unsigned)weather.humidity_rh);
+        }
         /* 非缓存时显示相对收到时刻的分钟数。 */
         else
         {
@@ -3350,7 +3377,7 @@ static void refresh_weather(void)
                                (unsigned long)(lv_tick_elaps(weather.received_ms) / 60000));
         }
         /* 缓存数据或超过1小时未更新时，文字降为灰色提示不再新鲜。 */
-        if (weather.cached != 0 || lv_tick_elaps(weather.received_ms) >= 3600000)
+        if (app_weather_is_fresh(lv_tick_get()) == 0)
         {
             ui_set_text_color(s_view.weather.label, UI_MUTED);
             ui_set_text_color(s_view.weather.condition, UI_MUTED);

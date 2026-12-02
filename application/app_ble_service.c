@@ -252,8 +252,7 @@ static void app_ble_receive(uint8_t sport_mode)
     app_ble_receive_frames(sport_mode);
     now_ms = (uint32_t)xTaskGetTickCount();
     app_weather_get_snapshot(&weather);
-    app_baro_set_reference(weather.sea_level_pa, weather.temperature_x10,
-                           weather.valid != 0 && weather.cached == 0 && (uint32_t)(now_ms - weather.received_ms) < 3600000);
+    app_baro_set_reference(weather.sea_level_pa, weather.temperature_x10, app_weather_is_fresh(now_ms));
     if (app_weather_take_altitude(&altitude_m, now_ms) == 0 && sport_mode == 0)
     {
         app_baro_calibrate_altitude(altitude_m, 1);

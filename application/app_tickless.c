@@ -32,6 +32,10 @@
 
 /* 保持TPS3823连续计时；400ms上限给最短900ms超时留出运行裕量，普通熄屏还受25ms传感器期限限制。 */
 #define APP_TICKLESS_MAX_TICKS 400
+#define APP_TICKLESS_MAX_ELAPSED_TICKS (APP_TICKLESS_MAX_TICKS + 10)
+#if APP_TICKLESS_MAX_ELAPSED_TICKS >= configTICK_RATE_HZ
+#error RTC subsecond compensation requires sleep and recovery to take less than one second.
+#endif
 #define APP_TICKLESS_STOP_MIN_TICKS 5
 /* PB12只在MOT已武装时作为STOP唤醒源。 */
 #define APP_TICKLESS_MPU_EXTI_LINE 12
@@ -114,7 +118,7 @@ void app_tickless_sleep(uint32_t expected_ticks)
 {
     /* 每 tick 对应的 CPU 周期数：84MHz 主频 / 1000Hz 节拍 = 84000。 */
     const uint32_t counts_per_tick = configCPU_CLOCK_HZ / configTICK_RATE_HZ;
-    /* control 保存 SysTick 原 CTRL 配置；remaining 为停表时剩余计数；rtc_start/rtc_end 为一分钟内计数；
+    /* control 保存 SysTick 原 CTRL 配置；remaining 为停表时剩余计数；rtc_start/rtc_end 为本秒内的亚秒计数；
      * elapsed_counts 为折算出的总 CPU 周期；phase 为停表时已走过的当前 tick 相位。 */
     uint32_t control, remaining, rtc_start, rtc_end, elapsed_counts, phase;
     /* complete_ticks 为实测完整tick，step_ticks 为期限前可直接推进的部分。 */
@@ -145,8 +149,8 @@ void app_tickless_sleep(uint32_t expected_ticks)
     }
     /* 清 SLEEPDEEP 位，默认走 Sleep 而非 STOP；与原HAL Sleep入口一致，保留外设时钟。 */
     SCB->SCR &= ~SCB_SCR_SLEEPDEEP_Msk; /* 与原HAL Sleep入口一致，保留外设时钟。 */
-    /* 读取 RTC 一分钟内递增计数作为睡眠起点的参考时基。 */
-    rtc_start = watch_rtc_get_counter();
+    /* 读取 RTC 亚秒计数，检查本轮补时参考是否可用。 */
+    rtc_start = watch_rtc_get_subsecond();
     /* RTC 参考不可用（UINT32_MAX）或等待短于 2 tick 时不做补偿，只保留 1ms 心跳 WFI。 */
     if (rtc_start == UINT32_MAX || expected_ticks < 2)
     {
@@ -203,8 +207,8 @@ void app_tickless_sleep(uint32_t expected_ticks)
     rtc_start_cycle = DWT->CYCCNT;
     /* 记录 TIM2 起始计数值，STOP 后据此补回停钟时间。 */
     timer_start = TIM2->CNT;
-    /* 再次读取 RTC 一分钟内计数，作为实际睡眠区间起点。 */
-    rtc_start = watch_rtc_get_counter();
+    /* 再次读取 RTC 亚秒计数，作为实际睡眠区间起点。 */
+    rtc_start = watch_rtc_get_subsecond();
     /* 若这次读数不可用，撤销 STOP 唤醒并退回 Sleep 路径。 */
     if (use_stop != 0 && rtc_start == UINT32_MAX)
     {
@@ -324,15 +328,16 @@ void app_tickless_sleep(uint32_t expected_ticks)
     rtc_end_cycle = DWT->CYCCNT;
     /* 读取 TIM2 结束计数值。 */
     timer_end = TIM2->CNT;
-    /* 读取 RTC 一分钟内计数作为睡眠终点参考。 */
-    rtc_end = watch_rtc_get_counter();
+    /* 读取 RTC 亚秒计数作为睡眠终点参考。 */
+    rtc_end = watch_rtc_get_subsecond();
     uint32_t rtc_delta = UINT32_MAX;
     if (rtc_start != UINT32_MAX && rtc_end != UINT32_MAX)
     {
-        rtc_delta = (rtc_end + WATCH_RTC_COUNTER_MOD - rtc_start) % WATCH_RTC_COUNTER_MOD;
+        /* 一轮休眠短于一秒，SSR跨秒回绕时用一秒模数补回。 */
+        rtc_delta = (rtc_end + WATCH_RTC_SUBSECOND_HZ - rtc_start) % WATCH_RTC_SUBSECOND_HZ;
     }
-    /* 给时钟恢复留余量，同时拒绝无效读数和整秒或整分钟跳变。 */
-    if (rtc_delta > (APP_TICKLESS_MAX_TICKS + 10) * WATCH_RTC_SUBSECOND_HZ / configTICK_RATE_HZ)
+    /* 给时钟恢复留10ms余量，异常亚秒差值继续按原故障路径处理。 */
+    if (rtc_delta > APP_TICKLESS_MAX_ELAPSED_TICKS * WATCH_RTC_SUBSECOND_HZ / configTICK_RATE_HZ)
     {
         if (use_stop != 0)
         {
@@ -354,7 +359,7 @@ void app_tickless_sleep(uint32_t expected_ticks)
         rtc_delta = UINT32_MAX;
     }
 
-    /* RTC可用时以一分钟内计数为准：两次读数之差按 84MHz / 32768Hz 折算成CPU周期，
+    /* RTC可用时以亚秒模差为准：两次读数之差按 84MHz / 32768Hz 折算成CPU周期，
      * 除不尽的余数留在 s_rtc_fraction 里下一轮继续折算，避免每轮都向下取整把空闲时间越睡越少。 */
     if (rtc_delta != UINT32_MAX)
     {

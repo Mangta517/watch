@@ -495,6 +495,7 @@ uint8_t app_battery_log_get_status(app_battery_log_status_struct *status)
         return 1;
     }
     *status = s_log.status;
+    status->can_clear = 1;
     if (s_steps.available != 0)
     {
         status->step_slots = (uint16_t)(s_steps.next_slot - STEP_LOG_FIRST_SLOT - 1);

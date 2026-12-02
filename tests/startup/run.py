@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix="watch-startup-") as out:
     ], cwd=root, check=True)
     for mode in ["mot_irq", "mot_screen", "mot_sport", "mot_heart", "mot_heart_fast", "mot_health", "mot_baro", "mot_poll", "mot_compass_offline",
                  "mpu_cooldown", "mpu_cooldown_wrap", "mpu_cooldown_window", "mpu_cooldown_window_wrap",
-                 "late_lse", "activity_cadence", "activity_cadence_wrap", "sample_retry", "sample_retry_sleep",
+                 "late_lse", "rtc_runtime_recovery", "battery_sleep_deadline", "activity_cadence", "activity_cadence_wrap", "sample_retry", "sample_retry_sleep",
                  "sample_retry_success", "sample_retry_success_sleep", "sample_retry_wrap", "ok", "devices_failed",
                  "display_alloc_failed", "sensor_alloc_failed", "restored", "load_error",
                  "cal_success", "cal_failed", "save_error", "manual_cal", "watchdog_progress", "watchdog_wrap",

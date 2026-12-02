@@ -516,6 +516,12 @@ static void receive_power_tests(void)
     host_tick += 2000;
     app_ble_update_power(0, 0, 0);
     assert(host_snapshot().enabled != 0);
+    host_tick = weather.received_ms - 37; /* 原帧收到后，毫秒计数已走完一圈。 */
+    host_service(1, 0);
+    assert(host_temperature_valid == 0);
+    host_feed("WEATHER,3,263,80\n");
+    host_service(1, 0);
+    assert(host_temperature_valid != 0);
     puts("PASS: one-shot altitude delivery, RX/CLEAR/loss recovery, timebase offset, AT/RTC guards and ECO power policy.");
 }
 

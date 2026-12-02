@@ -10,13 +10,16 @@ import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanResult;
 import android.bluetooth.le.ScanSettings;
+import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.location.LocationManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -30,6 +33,7 @@ import android.widget.TextView;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -51,6 +55,7 @@ public final class OtaActivity extends Activity
     private ProgressBar progress;
     private Button choose, scan, start, stop;
     private byte[] image;
+    private CancellationSignal image_load;
     private BluetoothDevice target;
     private volatile OtaUpgrade.Connection ble;
     private BluetoothLeScanner scanner;
@@ -187,6 +192,7 @@ public final class OtaActivity extends Activity
 
     private void chooseImage()
     {
+        cancel_image_load();
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
@@ -202,42 +208,135 @@ public final class OtaActivity extends Activity
             return;
         }
         Uri uri = data.getData();
+        cancel_image_load();
+        CancellationSignal request = new CancellationSignal();
+        image_load = request;
         image = null;
-        try (InputStream input = getContentResolver().openInputStream(uri);
-             ByteArrayOutputStream output = new ByteArrayOutputStream())
+        status.setText("正在读取并检查 BIN 文件…");
+        setButtons();
+        ContentResolver resolver = getApplicationContext().getContentResolver();
+        WeakReference<OtaActivity> activity = new WeakReference<>(this);
+        new Thread(() -> read_image(resolver, uri, request, activity), "ota-bin-reader").start();
+    }
+
+    private void cancel_image_load()
+    {
+        CancellationSignal request = image_load;
+        if (request != null)
         {
-            if (input == null)
-            {
-                throw new IOException("无法打开所选文件");
-            }
-            byte[] buffer = new byte[4096];
-            int count;
-            while ((count = input.read(buffer)) != -1)
-            {
-                if (output.size() + count > OtaProtocol.MAX_IMAGE)
-                {
-                    throw new IOException("BIN超过320KiB的APP分区");
-                }
-                output.write(buffer, 0, count);
-            }
-            byte[] selected = output.toByteArray();
+            image_load = null;
+            request.cancel();
+            status.setText("已停止读取，请重新选择 APP BIN。");
+            setButtons();
+        }
+    }
+
+    private static void read_image(ContentResolver resolver, Uri uri, CancellationSignal request, WeakReference<OtaActivity> activity)
+    {
+        byte[] selected;
+        String message;
+        try
+        {
+            selected = read_image_bytes(resolver, uri, request);
+            request.throwIfCanceled();
             OtaProtocol.command(selected);
-            String name = "所选BIN";
-            try (Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null))
-            {
-                if (cursor != null && cursor.moveToFirst())
-                {
-                    name = cursor.getString(0);
-                }
-            }
-            image = selected;
-            status.setText(name + "\n" + selected.length + " 字节\n文件检查通过，可以开始升级。");
-            progress.setProgress(0);
+            String name = image_name(resolver, uri, request);
+            message = name + "\n" + selected.length + " 字节\n文件检查通过，可以开始升级。";
         }
         catch (Exception error)
         {
-            status.setText("文件检查失败：" + error.getMessage());
+            selected = null;
+            message = "文件检查失败：" + error.getMessage();
         }
+        OtaActivity page = activity.get();
+        if (page != null && !request.isCanceled())
+        {
+            page.image_load_result(request, selected, message);
+        }
+    }
+
+    private static byte[] read_image_bytes(ContentResolver resolver, Uri uri, CancellationSignal request) throws IOException
+    {
+        try (AssetFileDescriptor file = resolver.openAssetFileDescriptor(uri, "r", request))
+        {
+            if (file == null)
+            {
+                throw new IOException("无法打开所选文件");
+            }
+            // 打开后远端取消信号已解除，关闭描述符才能唤醒阻塞的读取。
+            request.setOnCancelListener(() ->
+            {
+                try
+                {
+                    file.close();
+                }
+                catch (IOException ignored)
+                {
+                }
+            });
+            try
+            {
+                request.throwIfCanceled();
+                // 流与 AssetFileDescriptor 共用一个描述符，由外层统一关闭。
+                InputStream input = file.createInputStream();
+                ByteArrayOutputStream output = new ByteArrayOutputStream();
+                byte[] buffer = new byte[4096];
+                while (true)
+                {
+                    request.throwIfCanceled();
+                    int count = input.read(buffer);
+                    if (count == -1)
+                    {
+                        break;
+                    }
+                    if (output.size() + count > OtaProtocol.MAX_IMAGE)
+                    {
+                        throw new IOException("BIN超过320KiB的APP分区");
+                    }
+                    output.write(buffer, 0, count);
+                }
+                return output.toByteArray();
+            }
+            finally
+            {
+                request.setOnCancelListener(null);
+            }
+        }
+    }
+
+    private static String image_name(ContentResolver resolver, Uri uri, CancellationSignal request)
+    {
+        try (Cursor cursor = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null, request))
+        {
+            if (cursor != null && cursor.moveToFirst())
+            {
+                String name = cursor.getString(0);
+                if (name != null && !name.isEmpty())
+                {
+                    return name;
+                }
+            }
+        }
+        catch (RuntimeException ignored)
+        {
+        }
+        return "所选BIN";
+    }
+
+    private void image_load_result(CancellationSignal request, byte[] selected, String message)
+    {
+        ui.post(() ->
+        {
+            if (destroyed || isFinishing() || image_load != request)
+            {
+                return;
+            }
+            image_load = null;
+            image = selected;
+            status.setText(message);
+            progress.setProgress(0);
+            setButtons();
+        });
     }
 
     private boolean permitted()
@@ -538,8 +637,8 @@ public final class OtaActivity extends Activity
     {
         boolean idle = !running && !scanning && deviceDialog == null;
         choose.setEnabled(idle);
-        scan.setEnabled(idle);
-        start.setEnabled(idle);
+        scan.setEnabled(idle && image_load == null);
+        start.setEnabled(idle && image_load == null);
         stop.setEnabled(running || scanning || deviceDialog != null);
     }
 
@@ -944,6 +1043,7 @@ public final class OtaActivity extends Activity
     protected void onStop()
     {
         foreground = false;
+        cancel_image_load();
         // 首次SPP配对弹窗可能覆盖Activity；仍由连接超时和主动取消约束等待。
         OtaUpgrade.Connection active = ble;
         if (!isFinishing() && active instanceof OtaSppTransport && ((OtaSppTransport)active).isConnecting())
@@ -962,6 +1062,7 @@ public final class OtaActivity extends Activity
     protected void onDestroy()
     {
         destroyed = true;
+        cancel_image_load();
         cancelled = true;
         stopScan();
         dismissDeviceDialog();

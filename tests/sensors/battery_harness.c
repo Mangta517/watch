@@ -76,7 +76,9 @@ static uint16_t reference_value = 1500;
 static uint32_t selected_channel;
 static HAL_StatusTypeDef config_result = HAL_OK;
 static uint8_t fail_battery_channel;
-static uint32_t starts, polls, reads, stops;
+static uint32_t starts, polls, reads, stops, fail_poll_at;
+static uint8_t sample_index;
+static const uint16_t *reference_samples, *battery_samples;
 static uint8_t locked, allocation_failed;
 static unsigned fatal_errors;
 static HAL_StatusTypeDef start_result = HAL_OK;
@@ -124,6 +126,7 @@ HAL_StatusTypeDef HAL_ADC_ConfigChannel(ADC_HandleTypeDef *adc, ADC_ChannelConfT
     assert(host_adc_clock_enabled != 0 && primask == 0);
     assert(adc == &hadc1 && config->Rank == 1 && config->SamplingTime == ADC_SAMPLETIME_480CYCLES);
     selected_channel = config->Channel;
+    sample_index = 0;
     if (fail_battery_channel != 0 && selected_channel == ADC_CHANNEL_1)
     {
         return HAL_ERROR;
@@ -146,6 +149,10 @@ HAL_StatusTypeDef HAL_ADC_PollForConversion(ADC_HandleTypeDef *adc, uint32_t tim
 {
     assert(host_adc_clock_enabled != 0 && primask == 0 && adc == &hadc1 && !locked && timeout_ms > 0 && timeout_ms <= 2U);
     ++polls;
+    if (polls == fail_poll_at)
+    {
+        return HAL_TIMEOUT;
+    }
     return poll_result;
 }
 
@@ -155,7 +162,17 @@ uint32_t HAL_ADC_GetValue(ADC_HandleTypeDef *adc)
     ++reads;
     if (selected_channel == ADC_CHANNEL_VREFINT)
     {
+        if (reference_samples != NULL)
+        {
+            assert(sample_index < 4);
+            return reference_samples[sample_index++];
+        }
         return reference_value;
+    }
+    if (battery_samples != NULL)
+    {
+        assert(sample_index < 4);
+        return battery_samples[sample_index++];
     }
     return adc_value;
 }
@@ -176,6 +193,7 @@ static void next_sample(void)
 static void check_shutdown(uint8_t sleep)
 {
     unsigned i;
+    uint32_t first_low_ms;
 
     reference_value = 1548; /* VDDA=3198mV，ADC 2081正好折算为3250mV。 */
     now_ms = UINT32_MAX - 12000;
@@ -205,16 +223,27 @@ static void check_shutdown(uint8_t sleep)
     poll_result = HAL_OK;
 
     now_ms += APP_BATTERY_SLEEP_PERIOD_MS;
+    assert(app_battery_low_wait_ms(now_ms) == UINT32_MAX);
     app_battery_service();
-    next_sample();
+    first_low_ms = now_ms;
     assert(shutdown_stage == 0);
-    shutdown_expected = 1;
     if (setjmp(shutdown_wait) == 0)
     {
-        next_sample();
+        do
+        {
+            uint32_t wait_ms = app_battery_low_wait_ms(now_ms);
+            if (sleep != 0 && wait_ms > 400)
+            {
+                wait_ms = 400;
+            }
+            assert(wait_ms != 0 && wait_ms <= APP_BATTERY_PERIOD_MS);
+            now_ms += wait_ms;
+            shutdown_expected = now_ms - first_low_ms == 2 * APP_BATTERY_PERIOD_MS;
+            app_battery_service();
+        } while (now_ms - first_low_ms < 2 * APP_BATTERY_PERIOD_MS);
         assert(0); /* 第三次有效低压采样后不会返回。 */
     }
-    assert(shutdown_stage == 4 && locked == 0);
+    assert(shutdown_stage == 4 && locked == 0 && now_ms - first_low_ms == 2 * APP_BATTERY_PERIOD_MS);
     puts("PASS: 3250mV requires three consecutive valid readings, including across tick wrap, then releases PA3.");
 }
 
@@ -373,16 +402,16 @@ static void check_sleep_sampling(void)
             next_sample();
         }
         app_battery_get_snapshot(&snapshot);
-        assert(snapshot.valid && starts == initial_starts + 16);
+        assert(snapshot.valid && starts == initial_starts + 64);
         now_ms += APP_BATTERY_SLEEP_PERIOD_MS - 1;
         app_battery_service();
-        assert(starts == initial_starts + 16);
+        assert(starts == initial_starts + 64);
         ++now_ms;
         app_battery_service();
-        assert(starts == initial_starts + 18 && stops == polls);
+        assert(starts == initial_starts + 72 && stops == polls);
         app_battery_set_sleep_mode(0);
         next_sample();
-        assert(starts == initial_starts + 20);
+        assert(starts == initial_starts + 80);
     }
     /* 相同的10秒电压变化，亮屏逐秒更新与熄屏一次更新保持相同滤波响应。 */
     for (profile = 0; profile < 2; ++profile)
@@ -445,8 +474,23 @@ static void check_reference_calibration(void)
         assert(snapshot.valid && snapshot.voltage_mv >= 3847 && snapshot.voltage_mv <= 3853);
         assert((ADC->CCR & ADC_CCR_TSVREFE) == 0 && selected_channel == ADC_CHANNEL_1);
     }
+    const uint16_t reference_burst[] = {1400, 1501, 1500, 1450};
+    const uint16_t battery_burst[] = {2600, 2388, 2500, 2389};
+    reference_samples = reference_burst;
+    battery_samples = battery_burst;
+    assert(battery_adc_read_raw(2, &raw, &vdda_mv) == HAL_OK);
+    assert(raw == 2389 && vdda_mv == 3300);
+    reference_samples = battery_samples = NULL;
+    assert(host_adc_clock_enabled == 0 && (ADC->CCR & ADC_CCR_TSVREFE) == 0);
+    puts("PASS: each ADC channel discards its first conversion and rejects an isolated outlier.");
+
     raw = 123;
     vdda_mv = 456;
+    fail_poll_at = polls + 7;
+    assert(battery_adc_read_raw(2, &raw, &vdda_mv) == HAL_TIMEOUT);
+    assert(raw == 123 && vdda_mv == 456 && polls == stops);
+    assert(host_adc_clock_enabled == 0 && (ADC->CCR & ADC_CCR_TSVREFE) == 0);
+    fail_poll_at = 0;
     fail_battery_channel = 1;
     assert(battery_adc_read_raw(2, &raw, &vdda_mv) == HAL_ERROR);
     assert(raw == 123 && vdda_mv == 456 && (ADC->CCR & ADC_CCR_TSVREFE) == 0);
@@ -533,13 +577,13 @@ int main(int argc, char **argv)
     app_battery_get_snapshot(&snapshot);
     assert(snapshot.valid && snapshot.adc_raw == 2389 && snapshot.voltage_mv == 3850);
     assert(snapshot.percent == 64);
-    assert(starts == 16 && polls == 16 && reads == 16 && stops == 16);
+    assert(starts == 64 && polls == 64 && reads == 64 && stops == 64);
     now_ms += APP_BATTERY_PERIOD_MS - 1;
     app_battery_service();
-    assert(starts == 16);
+    assert(starts == 64);
     ++now_ms;
     app_battery_service();
-    assert(starts == 18);
+    assert(starts == 72);
     adc_value = 0;
     next_sample();
     app_battery_get_snapshot(&snapshot);
@@ -587,7 +631,7 @@ int main(int argc, char **argv)
         assert(starts == previous_starts);
         ++now_ms;
         app_battery_service();
-        assert(starts == previous_starts + 2);
+        assert(starts == previous_starts + 8);
     }
     app_battery_get_snapshot(NULL);
     assert(!locked && fatal_errors == 0);

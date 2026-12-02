@@ -882,6 +882,9 @@ static void steps_legacy_tests(void)
 
 int main(int argc, char **argv)
 {
+    /* 已保存的开机标记1和第60秒3900mV电压槽。 */
+    const uint8_t saved_sample[] = {0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x75, 0x12,
+                                    0x3C, 0x00, 0x00, 0x00, 0x3C, 0x0F, 0xF3, 0x75};
     receive_during_flash = 1;
     assert(argc == 2);
     void *mapped = VirtualAlloc((void *)(uintptr_t)0x08000000, 0x80000,
@@ -990,6 +993,7 @@ int main(int argc, char **argv)
     }
     else if (strcmp(argv[1], "allocation") == 0)
     {
+        memcpy((void *)(uintptr_t)BATTERY_LOG_START_ADDR, saved_sample, sizeof(saved_sample));
         allocation_failed = 1;
         app_battery_log_init();
         app_battery_log_service(60);
@@ -997,7 +1001,25 @@ int main(int argc, char **argv)
         command("BATLOG,STATUS\n");
         pump(3);
         assert(strstr(output, "BATLOG,STATUS,0,0,15360,4"));
-        puts("PASS: mutex allocation error is visible and does not write Flash.");
+        output[0] = '\0';
+        command("BATLOG,READ\n");
+        pump(5);
+        assert(strcmp(output, "BATLOG,ERROR,UNAVAILABLE\r\n") == 0);
+        output[0] = '\0';
+        command("BATLOG,CLEAR\n");
+        pump(310);
+        assert(strcmp(output, "BATLOG,ERROR,UNAVAILABLE\r\n") == 0);
+        assert(erases == 0 && reset_prepares == 0);
+        command("BATLOG,STATUS\n");
+        pump(3);
+        assert(tx_count == 4 && app_battery_log_ble_service(1, tick) == 0);
+        allocation_failed = 0;
+        app_battery_log_init();
+        output[0] = '\0';
+        command("BATLOG,READ\n");
+        pump(12);
+        assert(strcmp(output, "BATLOG,BEGIN,1,2\r\nBATLOG,DATA,1,1,60,3900\r\nBATLOG,END,1\r\n") == 0);
+        puts("PASS: unavailable logger rejects READ and CLEAR, then exports the original sample once available.");
     }
     else if (strcmp(argv[1], "ble") == 0)
     {
@@ -1005,10 +1027,7 @@ int main(int argc, char **argv)
     }
     else if (strcmp(argv[1], "ble_starting") == 0)
     {
-        /* 已保存的开机标记1和第60秒3900mV电压槽。 */
-        const uint8_t saved[] = {0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x75, 0x12,
-                                 0x3C, 0x00, 0x00, 0x00, 0x3C, 0x0F, 0xF3, 0x75};
-        memcpy((void *)(uintptr_t)BATTERY_LOG_START_ADDR, saved, sizeof(saved));
+        memcpy((void *)(uintptr_t)BATTERY_LOG_START_ADDR, saved_sample, sizeof(saved_sample));
         assert(status().state == APP_BATTERY_LOG_STARTING);
         command("BATLOG,READ\n");
         pump(4);

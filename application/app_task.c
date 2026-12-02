@@ -55,6 +55,7 @@
 #define APP_POWER_SPORT                     8
 #define APP_SENSOR_SPORT_PERIOD_MS          10
 #define APP_SENSOR_SLEEP_WINDOW_MS          1600 /* 等待1Hz气压新转换。 */
+#define APP_SENSOR_BARO_STANDBY_RETRY_MS     400  /* 气压计待机写失败后的最短重试间隔。 */
 #define APP_SENSOR_BACKGROUND_IMU_PERIOD_MS MPU6050_SAMPLE_PERIOD_MS /* 后台40Hz计步和辅助抬腕。 */
 #define APP_SENSOR_SLEEP_POLL_MS            200  /* LVGL熄屏基础服务与看门狗进度检查。 */
 #define APP_SENSOR_SLEEP_MOT_POLL_MS        400  /* 静止熄屏的双任务看门狗节拍。 */
@@ -335,6 +336,7 @@ static void app_lvgl_task(void *pvParameters)
     HAL_StatusTypeDef status; /* 保存本拍RTC/蓝牙初始化服务的返回状态。 */
     HAL_StatusTypeDef rtc_result = HAL_BUSY;
     uint8_t rtc_finished = 0; /* RTC初始化是否已结束的标志。 */
+    uint8_t rtc_boot_ready = 0;
     uint8_t bt_finished = 0; /* 蓝牙初始化是否已结束的标志。 */
     uint32_t period_ms; /* 本拍LVGL主循环的等待周期(ms)。 */
     uint16_t day_key;
@@ -391,8 +393,13 @@ static void app_lvgl_task(void *pvParameters)
             rtc_finished = 1;
             rtc_result = status;
             calendar_restored = watch_rtc_is_synced();
-            app_diag_boot_set(APP_BOOT_RTC_END_MS, HAL_GetTick());
-            app_diag_boot_set(APP_BOOT_RTC_RESULT, (uint32_t)status);
+            /* 迟到的LSE仍可补记首次就绪；之后的恢复只更新运行期日历。 */
+            if (rtc_boot_ready == 0)
+            {
+                app_diag_boot_set(APP_BOOT_RTC_END_MS, HAL_GetTick());
+                app_diag_boot_set(APP_BOOT_RTC_RESULT, (uint32_t)status);
+                rtc_boot_ready = status == HAL_OK;
+            }
         }
         if (rtc_finished != 0 && (uint32_t)(HAL_GetTick() - calendar_ms) >= 1000)
         {
@@ -520,7 +527,8 @@ static void app_sensor_task(void *pvParameters)
     uint8_t uptime_saving = 0, weather_saving = 0; /* 开机秒数/天气的保存进度。 */
     uint8_t heart_saving = 0; /* 心率周期EEPROM保存进度。 */
     uint8_t ota_saving = 0; /* OTA标志保存进度；非0时其他保存让路。 */
-    uint32_t baro_ms, baro_window_ms, battery_ms, now_ms, power_state; /* 气压周期起点、气压窗口起点、电池节拍、当前毫秒、电源状态快照。 */
+    uint32_t baro_ms, baro_window_ms, baro_sleep_ms = 0; /* 气压周期、测量窗口和待机写入计时。 */
+    uint32_t now_ms, power_state;
     uint32_t period_ms = APP_SENSOR_TASK_PERIOD; /* 本轮调度周期，初值25ms。 */
     app_heart_struct heart; /* 心率快照，供本任务做调度判断。 */
     uint8_t sleeping = 0, environment_active = 0; /* 熄屏睡眠、温湿度窗口激活标志。 */
@@ -533,7 +541,8 @@ static void app_sensor_task(void *pvParameters)
     uint8_t imu_continuous, imu_background = 0, imu_mode_changed; /* 连续采样需求、后台40Hz模式、模式是否切换。 */
     uint8_t imu_reference = 0, reference_requested; /* 加速度参考模式当前值/请求值。 */
     uint8_t sporting = 0, sport_requested, sport_ready, sport_changed; /* 运动模式当前值、请求、可用条件、是否变化。 */
-    uint8_t baro_active = 1, baro_read, baro_sleep_pending = 0, sleep_changed; /* 气压激活/本拍读气压/待写气压休眠/睡眠切换。 */
+    uint8_t baro_active = 1, baro_read, baro_sleep_pending = 0, baro_sleep_due;
+    uint8_t sleep_changed;
     uint32_t aht_period_ms = APP_AHT21_PERIOD_MS, requested_aht_period_ms; /* 温湿度当前周期与请求周期(ms)。 */
     uint32_t environment_ms = 0, window_ms = 0; /* 温湿度节拍起点与本次窗口起点。 */
     uint32_t imu_wake_ms = 0; /* IMU预热起点。 */
@@ -576,10 +585,9 @@ static void app_sensor_task(void *pvParameters)
     app_diag_boot_set(APP_BOOT_CAL_RESULT, 0);
     /* 校准与各周期起点统一以当前tick为基准。 */
     xLastWakeTime = xTaskGetTickCount();
-    battery_ms = HAL_GetTick();
-    baro_ms = battery_ms;
-    baro_window_ms = battery_ms; /* 启动先取得一帧，此后保持5分钟相位，屏幕切换不重排。 */
-    lvgl_notify_ms = battery_ms;
+    baro_ms = HAL_GetTick();
+    baro_window_ms = baro_ms; /* 启动先取得一帧，此后保持5分钟相位，屏幕切换不重排。 */
+    lvgl_notify_ms = baro_ms;
     app_diag_boot_set(APP_BOOT_SAMPLING_BEGIN_MS, HAL_GetTick());
 
     for (;;)
@@ -641,13 +649,14 @@ static void app_sensor_task(void *pvParameters)
             environment_ms = HAL_GetTick();
             environment_active = 0;
         }
+        now_ms = HAL_GetTick(); /* 周期切换可能跨过毫秒，不能用更早的时间戳与新起点做无符号减法。 */
         /* 刚进入运动模式且气压还在采样：请求把它切到休眠，采样随之停止。 */
         if (sport_changed != 0 && sporting != 0 && baro_active != 0)
         {
             baro_sleep_pending = 1;
+            baro_sleep_ms = now_ms - APP_SENSOR_BARO_STANDBY_RETRY_MS; /* 本拍立即尝试首次待机。 */
             baro_active = 0;
         }
-        now_ms = HAL_GetTick(); /* 周期切换可能跨过毫秒，不能用更早的时间戳与新起点做无符号减法。 */
         /* 非运动且气压未激活，距上次周期起点已满5分钟或有待处理校准请求时：起一轮气压采样。 */
         if (sporting == 0 && baro_active == 0 &&
             ((uint32_t)(now_ms - baro_ms) >= APP_BARO_SAMPLE_PERIOD_MS || app_baro_calibration_pending() != 0))
@@ -734,15 +743,16 @@ static void app_sensor_task(void *pvParameters)
         }
         /* 本轮是否真的需要IMU：连续采样或存在待取帧。 */
         imu_active = s_sensor_mot_sleeping == 0 && (imu_continuous != 0 || imu_sample_pending != 0);
-        /* 总线需求：未睡眠，或温湿度/气压窗口激活，或气压休眠待写，或本轮要用IMU。 */
-        bus_needed = sleeping == 0 || environment_active != 0 || baro_active != 0 || baro_sleep_pending != 0 ||
+        baro_sleep_due = baro_sleep_pending != 0 && now_ms - baro_sleep_ms >= APP_SENSOR_BARO_STANDBY_RETRY_MS;
+        /* 总线需求：活跃窗口、到期的待机写入，或本轮其他传感器访问。 */
+        bus_needed = sleeping == 0 || environment_active != 0 || baro_active != 0 || baro_sleep_due != 0 ||
                      imu_active != 0 || compass_active != 0 || compass_work != APP_COMPASS_SERVICE_IDLE;
         if (bus_needed != 0)
         {
-            /* 有气压休眠待写时，尝试写一次；失败则保留标志，下一拍继续重试。 */
-            if (baro_sleep_pending != 0)
+            if (baro_sleep_due != 0)
             {
-                baro_sleep_pending = app_baro_set_sleep(1); /* 待机写失败只重试关转换，不重复采样或重排5分钟周期。 */
+                baro_sleep_pending = app_baro_set_sleep(1); /* 只重试关转换，沿用5分钟采样相位。 */
+                baro_sleep_ms = HAL_GetTick();
             }
             /* 非阻塞恢复：每个器件每拍至多推进一笔事务，失败冷却期间仍完成其他服务。 */
             if (imu_active != 0)
@@ -859,6 +869,7 @@ static void app_sensor_task(void *pvParameters)
             now_ms = HAL_GetTick();
             baro_ms += (uint32_t)(now_ms - baro_ms) / APP_BARO_SAMPLE_PERIOD_MS * APP_BARO_SAMPLE_PERIOD_MS;
             baro_sleep_pending = app_baro_set_sleep(1);
+            baro_sleep_ms = HAL_GetTick();
             baro_active = 0;
         }
         if (sleeping != 0)
@@ -900,23 +911,18 @@ static void app_sensor_task(void *pvParameters)
             {
                 period_ms = APP_SENSOR_ENVIRONMENT_POLL_MS;
             }
-            /* MOT按合并节拍检查，ADC仍由电池驱动的1s/10s期限控制。 */
-            if (s_sensor_mot_sleeping != 0 || (uint32_t)(now_ms - battery_ms) >= 1000)
+        }
+        /* 电池模块统一判断ADC期限；亮屏时仍错开气压和温湿度读回。 */
+        if (sleeping != 0 || baro_read == 0)
+        {
+            if (app_battery_wait_ms(HAL_GetTick()) == 0)
             {
-                battery_ms = now_ms;
                 app_battery_service();
             }
-        }
-        /* 亮屏且本拍没读气压、距上次电池服务满1000ms：服务电池。 */
-        else if (baro_read == 0 && (uint32_t)(now_ms - battery_ms) >= 1000)
-        {
-            battery_ms = now_ms;
-            app_battery_service();
-        }
-        /* 亮屏且本拍没读气压也未到电池节拍：推进一次温湿度转换。 */
-        else if (baro_read == 0)
-        {
-            app_aht21_service(); /* 转换等待仍分步检查，避开气压/电池读取轮次。 */
+            else if (sleeping == 0)
+            {
+                app_aht21_service();
+            }
         }
         if (uptime_saving == 0 && weather_saving == 0 && heart_saving == 0 && ota_saving == 0)
         {
@@ -960,7 +966,7 @@ static void app_sensor_task(void *pvParameters)
         }
         /* MOT档的指南针离线重连随心跳推进。 */
         if ((compass_active != 0 || (s_sensor_mot_sleeping == 0 && compass_work == APP_COMPASS_SERVICE_BUSY) ||
-             baro_sleep_pending != 0 || saving != 0) && period_ms > APP_SENSOR_BACKGROUND_IMU_PERIOD_MS)
+             saving != 0) && period_ms > APP_SENSOR_BACKGROUND_IMU_PERIOD_MS)
         {
             period_ms = APP_SENSOR_BACKGROUND_IMU_PERIOD_MS;
         }
@@ -987,6 +993,7 @@ static void app_sensor_task(void *pvParameters)
                 period_ms = app_sensor_limit_wait_ms(period_ms, now_ms - environment_ms, APP_AHT21_SLEEP_PERIOD_MS);
             }
             period_ms = app_sensor_limit_wait_ms(period_ms, 0, heart_wait_ms);
+            period_ms = app_sensor_limit_wait_ms(period_ms, 0, app_battery_low_wait_ms(now_ms));
             if (s_power_state != power_state)
             {
                 period_ms = 1; /* UI可能在MPU切档期间已更新亮屏/SPORT请求。 */
@@ -1023,16 +1030,30 @@ static void app_sensor_task(void *pvParameters)
             continue;
         }
         now_tick = xTaskGetTickCount();
-        /* 已超过一个周期：只让出1拍，以实际唤醒时刻重排，不补跑旧轮询或再等完整周期。 */
-        if ((TickType_t)(now_tick - xLastWakeTime) >= pdMS_TO_TICKS(period_ms))
+        TickType_t elapsed_ticks = now_tick - xLastWakeTime;
+        TickType_t period_ticks = pdMS_TO_TICKS(period_ms);
+        if (sleeping != 0 && elapsed_ticks < period_ticks)
+        {
+            /* 电池剩余时间从当前拍末起算，补回已消耗的本拍时间。 */
+            uint32_t battery_wait_ms = app_battery_low_wait_ms(HAL_GetTick());
+            if (battery_wait_ms < period_ms)
+            {
+                TickType_t battery_ticks = pdMS_TO_TICKS(battery_wait_ms);
+                if (battery_ticks < period_ticks - elapsed_ticks)
+                {
+                    period_ticks = elapsed_ticks + battery_ticks;
+                }
+            }
+        }
+        /* 已超期时只让出1拍，不补跑旧轮询。 */
+        if (elapsed_ticks >= period_ticks)
         {
             vTaskDelay(1);
             xLastWakeTime = xTaskGetTickCount();
         }
         else
         {
-            /* 未超期：从上一拍起点睡到下一个周期边界，保持固定节拍。 */
-            vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(period_ms));
+            vTaskDelayUntil(&xLastWakeTime, period_ticks);
         }
     }
 }

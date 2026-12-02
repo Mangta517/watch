@@ -74,10 +74,15 @@ void watch_rtc_init_begin(void)
 
 HAL_StatusTypeDef watch_rtc_init_service(void)
 {
-    /* 没有待完成的启动流程时，直接返回上一次记录的启动结果 */
     if (rtc_init_active == 0)
     {
-        return rtc_start_status;
+        if (rtc_configured == 0 || rtc_ready != 0)
+        {
+            return rtc_start_status;
+        }
+        /* 运行期同步超时后，沿用有界初始化重试，保留日历和备份标记。 */
+        rtc_init_active = 1;
+        rtc_start_status = HAL_TIMEOUT;
     }
     /* LSE就绪后尝试配置；INITF或RSF超时后由LVGL按正常节拍重试。 */
     if (__HAL_RCC_GET_FLAG(RCC_FLAG_LSERDY) != 0)
@@ -434,7 +439,7 @@ static uint32_t watch_rtc_read_counter(void)
     }
     /* 秒×32768 得到整秒计数，再加本秒已经过的亚秒计数，得到0~一分钟模数内的递增相位。 */
     counter = (uint32_t)time.Seconds * WATCH_RTC_SUBSECOND_HZ + (WATCH_RTC_SUBSECOND_HZ - 1 - time.SubSeconds);
-    /* 返回值始终小于WATCH_RTC_COUNTER_MOD，tickless按该模数做无符号差值。 */
+    /* 返回值始终小于WATCH_RTC_COUNTER_MOD。 */
     return counter;
 }
 
@@ -446,16 +451,24 @@ uint32_t watch_rtc_get_counter(void)
 
 uint32_t watch_rtc_get_subsecond(void)
 {
-    /* counter 保存一分钟内的递增计数；无效值原样返回。 */
-    uint32_t counter = watch_rtc_read_counter();
-
-    /* 未就绪或读取失败保持原UINT32_MAX无效值语义。 */
-    if (counter == UINT32_MAX)
+    if (rtc_ready == 0 || __HAL_RCC_GET_FLAG(RCC_FLAG_LSERDY) == 0)
     {
         return UINT32_MAX;
     }
-    /* 只保留本秒内的相位，维持原接口0~32767语义。 */
-    return counter % WATCH_RTC_SUBSECOND_HZ;
+
+    /* 只用SSR补时，避免跨秒时日历秒与亚秒影子不同步。 */
+    for (uint8_t attempt = 0; attempt < 3; ++attempt)
+    {
+        uint32_t first = RTC->SSR;
+        (void)RTC->DR; /* 释放SSR读取后的日历锁存。 */
+        uint32_t second = RTC->SSR;
+        (void)RTC->DR;
+        if (first == second && second < WATCH_RTC_SUBSECOND_HZ && __HAL_RCC_GET_FLAG(RCC_FLAG_LSERDY) != 0)
+        {
+            return WATCH_RTC_SUBSECOND_HZ - 1 - second;
+        }
+    }
+    return UINT32_MAX;
 }
 
 uint8_t watch_rtc_start_wakeup(uint32_t subsecond_counts)

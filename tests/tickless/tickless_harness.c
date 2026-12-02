@@ -24,7 +24,7 @@ Host_Rtc_Type host_rtc;
 static uint8_t stop_low_voltage, sleep_expiry_before_reload;
 static uint8_t pll_lock_failed, sysclk_switch_failed;
 #define HOST_COUNTS_PER_TICK (configCPU_CLOCK_HZ / configTICK_RATE_HZ)
-static uint32_t rtc_read_cycles;
+static uint32_t rtc_read_cycles, rtc_calendar_glitch;
 static uint64_t rtc_cpu_fraction;
 volatile uint32_t uwTick;
 static uint32_t kernel_tick, pending_ticks, rtc_count, sleep_rtc_counts, step_limit;
@@ -270,7 +270,7 @@ void host_barrier(void)
     }
 }
 
-uint32_t watch_rtc_get_counter(void)
+static uint32_t read_rtc_count(uint32_t modulus, uint32_t calendar_glitch)
 {
     uint32_t result;
     assert(irq_masked);
@@ -283,7 +283,12 @@ uint32_t watch_rtc_get_counter(void)
     {
         return UINT32_MAX;
     }
-    result = rtc_count % WATCH_RTC_COUNTER_MOD;
+    result = rtc_count;
+    if (read_calls == 3)
+    {
+        result += calendar_glitch;
+    }
+    result %= modulus;
     /* RTC读取返回前仍在运行CPU；该开销不能因SysTick暂停而丢掉。 */
     if (read_calls >= 2U)
     {
@@ -294,6 +299,17 @@ uint32_t watch_rtc_get_counter(void)
         rtc_cpu_fraction %= configCPU_CLOCK_HZ;
     }
     return result;
+}
+
+/* 旧日历路径可在醒后混入一秒，SSR路径仍返回正确的亚秒相位。 */
+uint32_t watch_rtc_get_counter(void)
+{
+    return read_rtc_count(WATCH_RTC_COUNTER_MOD, rtc_calendar_glitch);
+}
+
+uint32_t watch_rtc_get_subsecond(void)
+{
+    return read_rtc_count(WATCH_RTC_SUBSECOND_HZ, 0);
 }
 
 eSleepModeStatus eTaskConfirmSleepModeStatus(void)
@@ -373,7 +389,7 @@ static void reset(uint32_t phase_cycles)
     step_limit = 20U;
     rtc_count = 0;
     rtc_ready = 1;
-    rtc_read_cycles = 0;
+    rtc_read_cycles = rtc_calendar_glitch = 0;
     rtc_cpu_fraction = 0;
     screen_off = wakeup_armed = wakeup_failed = sync_failed = mot_armed = 0;
     stop_low_voltage = sleep_expiry_before_reload = 0;
@@ -695,9 +711,26 @@ int main(void)
 
     reset(0);
     screen_off = 1;
-    sleep_rtc_counts = WATCH_RTC_COUNTER_MOD - 10;
-    expect_stop_fault(20, 42, WATCH_RTC_COUNTER_MOD - 10);
+    sleep_rtc_counts = 0x347B; /* 比410ms门限多一拍。 */
+    expect_stop_fault(400, 42, 0x347B);
     assert(kernel_tick == 0 && TIM2->CNT == 0);
+
+    /* 全部四种实测差值：日历秒多一秒，但跨秒的SSR模差仍应正确补时。 */
+    const uint32_t captured_counts[] = {0x809A, 0x824A, 0x82CA, 0xB2CA};
+    for (i = 0; i < sizeof(captured_counts) / sizeof(captured_counts[0]); ++i)
+    {
+        reset(0);
+        screen_off = 1;
+        step_limit = 400;
+        rtc_count = WATCH_RTC_SUBSECOND_HZ - 100;
+        rtc_calendar_glitch = WATCH_RTC_SUBSECOND_HZ;
+        sleep_rtc_counts = captured_counts[i] - WATCH_RTC_SUBSECOND_HZ;
+        app_tickless_sleep(400);
+        assert(stops == 1 && !wakeup_armed && reset_tag == 0);
+        assert(kernel_tick == sleep_rtc_counts * 1000 / WATCH_RTC_SUBSECOND_HZ && uwTick == kernel_tick);
+        assert(TIM2->CNT == sleep_rtc_counts * 10000 / WATCH_RTC_SUBSECOND_HZ);
+    }
+    puts("PASS: STOP compensates all four logged intervals across SSR wrap with a one-second calendar error.");
 
     for (i = 0; i < 7U; ++i)
     {
@@ -873,7 +906,7 @@ int main(void)
     app_tickless_sleep(20);
     assert(stops == 1 && (DBGMCU->CR & DBGMCU_CR_DBG_STOP) != 0);
 
-    /* 大请求始终截到400ms，RTC秒/分钟/午夜模数回绕仍正确补时。 */
+    /* 大请求始终截到400ms，跨秒、跨分钟时SSR回绕仍正确补时。 */
     for (i = 0; i < 3; ++i)
     {
         reset(0);

@@ -31,6 +31,7 @@ typedef struct
     uint32_t capacity; /* 新布局15360槽；旧日志已进入尾部时保持16384槽可导出。 */
     uint16_t step_slots, step_capacity; /* 0容量表示尚未启用步数持久化分区。 */
     app_battery_log_state state;
+    uint8_t can_clear; /* 日志锁已建立，可读取已扫描的记录及执行显式清空。 */
 } app_battery_log_status_struct;
 
 typedef struct

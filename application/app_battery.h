@@ -35,6 +35,10 @@ uint8_t app_battery_voltage_to_percent(uint32_t voltage_mv);
 void app_battery_init(void);
 /* sensor任务设置屏幕状态；常态熄屏10s，启动和低压确认保持1s。 */
 void app_battery_set_sleep_mode(uint8_t sleeping);
+/* 距下一次ADC采样的毫秒数，由当前档位和上次转换起点决定。 */
+uint32_t app_battery_wait_ms(uint32_t now_ms);
+/* 只有在确认低压时才为调度提供额外唤醒期限。 */
+uint32_t app_battery_low_wait_ms(uint32_t now_ms);
 /* 到期采内部参考和电池并更新滤波快照；连续3次有效电压≤3250mV时释放电源锁存。 */
 void app_battery_service(void);
 /* UI等消费方取一致快照(加锁整体复制)；NULL不处理，锁未建时输出全零。 */

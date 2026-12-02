@@ -1,6 +1,7 @@
 package dev.mangta.wave;
 
 import java.util.ArrayList;
+import java.util.function.Predicate;
 
 /** 筛选并择优手机GNSS定位与NMEA GGA海拔，避免静止无speed或厂商NMEA时间戳差异导致误拒。 */
 final class AltitudeFixSelector<T>
@@ -71,6 +72,7 @@ final class AltitudeFixSelector<T>
     }
 
     private final boolean requireNmea;
+    private Predicate<T> hasMslAltitude;
     private int fixCount;
     private Sample<T> lastSample;
     private Sample<T> pendingEligible;
@@ -97,6 +99,33 @@ final class AltitudeFixSelector<T>
     AltitudeFixSelector(boolean requireNmea)
     {
         this.requireNmea = requireNmea;
+    }
+
+    Selected<T> useNmeaFallback(Predicate<T> hasMslAltitude, long nowElapsedMs)
+    {
+        this.hasMslAltitude = hasMslAltitude;
+        candidates.removeIf(candidate -> needsNmea(candidate.sample) && Double.isNaN(candidate.nmeaAltitudeM));
+        return evaluate(nowElapsedMs);
+    }
+
+    boolean isUsable(Selected<T> selected, long nowElapsedMs)
+    {
+        return selected.sample.fixElapsedMs > lastMovingFixElapsedMs && isCandidateFresh(selected.sample, nowElapsedMs);
+    }
+
+    Selected<T> reject(Selected<T> selected, long nowElapsedMs)
+    {
+        if (pendingEligible == selected.sample)
+        {
+            pendingEligible = null;
+        }
+        candidates.removeIf(candidate -> candidate.sample == selected.sample);
+        return evaluate(nowElapsedMs);
+    }
+
+    private boolean needsNmea(Sample<T> sample)
+    {
+        return requireNmea || (hasMslAltitude != null && !hasMslAltitude.test(sample.payload));
     }
 
     Selected<T> onLocation(Sample<T> sample, long nowElapsedMs)
@@ -223,7 +252,7 @@ final class AltitudeFixSelector<T>
         {
             return "收敛中 " + accuracy;
         }
-        if (requireNmea && eligibleWaitingGga)
+        if (eligibleWaitingGga)
         {
             return "等GGA " + accuracy;
         }
@@ -240,7 +269,7 @@ final class AltitudeFixSelector<T>
         {
             return "检测到模拟定位，请关闭模拟位置后重试";
         }
-        if (requireNmea && eligibleEverSeen)
+        if ((requireNmea || hasMslAltitude != null) && eligibleEverSeen)
         {
             if (ggaCount == 0)
             {
@@ -307,7 +336,7 @@ final class AltitudeFixSelector<T>
             else
             {
                 double ggaAlt = matchGga(pendingEligible, nowElapsedMs);
-                if (requireNmea && Double.isNaN(ggaAlt))
+                if (needsNmea(pendingEligible) && Double.isNaN(ggaAlt))
                 {
                     eligibleWaitingGga = true;
                 }
@@ -315,10 +344,6 @@ final class AltitudeFixSelector<T>
                 {
                     eligibleWaitingGga = false;
                     Selected<T> paired = new Selected<>(pendingEligible, ggaAlt);
-                    if (isFastFix(pendingEligible))
-                    {
-                        return paired;
-                    }
                     if (candidates.isEmpty())
                     {
                         candidateStartElapsedMs = nowElapsedMs;
@@ -331,6 +356,10 @@ final class AltitudeFixSelector<T>
                     else if (!Double.isNaN(ggaAlt))
                     {
                         candidates.set(lastIndex, paired);
+                    }
+                    if (isFastFix(pendingEligible))
+                    {
+                        return paired;
                     }
                 }
             }

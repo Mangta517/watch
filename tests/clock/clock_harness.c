@@ -12,7 +12,7 @@ Host_Cycle_Type host_cycles;
 uint32_t SystemCoreClock = 84000000;
 uint32_t host_rtc_source;
 static uint8_t init_registers, fresh_init, mismatch_ssr;
-static uint32_t saved_prer, saved_date;
+static uint32_t saved_prer, saved_date, saved_time;
 #define backup host_rtc.BKP0R
 static uint32_t rtc_subsecond, prescaler_changes;
 static uint32_t tick, lse_ready, tick_reads;
@@ -121,6 +121,7 @@ void host_write_protection(RTC_HandleTypeDef *rtc, uint8_t enabled)
         set_phase_nops = set_elapsed_nops = 0;
         saved_prer = RTC->PRER;
         saved_date = RTC->DR;
+        saved_time = RTC->TR;
         fresh_init = backup != 0x52544330U && backup != 0x52544331U;
     }
     else if (runtime_set_active != 0)
@@ -142,7 +143,8 @@ void host_write_protection(RTC_HandleTypeDef *rtc, uint8_t enabled)
             }
             init_registers = 0;
         }
-        else if (rtc->State == HAL_RTC_STATE_READY)
+        /* RSF超时只影响影子寄存器，已写入TR的时间仍生效。 */
+        else if (rtc->State == HAL_RTC_STATE_READY || RTC->TR != saved_time)
         {
             uint32_t hours = ((RTC->TR >> 20) & 3) * 10 + ((RTC->TR >> 16) & 15);
             uint32_t minutes = ((RTC->TR >> 12) & 7) * 10 + ((RTC->TR >> 8) & 15);
@@ -452,12 +454,21 @@ int main(int argc, char **argv)
     assert(set_calls == calls && backup == 0x52544331 && !shadow_locked);
     get_status = HAL_OK;
     puts("PASS: read-only RTC status exposes raw marker, LSE, readiness and read errors without changing time or backup.");
-    rtc_subsecond = 12345U;
-    assert(watch_rtc_get_subsecond() == 12345U && !shadow_locked);
-    rtc_subsecond = 32767U;
-    assert(watch_rtc_get_subsecond() == 32767U && !shadow_locked);
-    rtc_subsecond = 0;
+    /* 日历秒读失败时，tickless仍应能直接取得SSR相位。 */
+    read_calls = get_time_calls;
+    get_status = HAL_ERROR;
+    RTC->SSR = 32767 - 12345;
+    assert(watch_rtc_get_subsecond() == 12345 && !shadow_locked);
+    RTC->SSR = 0;
+    assert(watch_rtc_get_subsecond() == 32767 && !shadow_locked);
+    RTC->SSR = 32767;
     assert(watch_rtc_get_subsecond() == 0 && !shadow_locked);
+    RTC->SSR = 32768;
+    assert(watch_rtc_get_subsecond() == UINT32_MAX);
+    assert(get_time_calls == read_calls);
+    get_status = HAL_OK;
+    rtc_subsecond = 0;
+    puts("PASS: reading SSR phase requires no HAL calendar read and rejects out-of-range SSR.");
 
     /* 真实的一分钟内递增计数：由同一次时间/日期快照的"秒×32768 + 本秒已过亚秒"合成；
      * 跨秒、跨分和午夜都按 WATCH_RTC_COUNTER_MOD 取模，差值仍恰为一整秒。 */
@@ -476,6 +487,7 @@ int main(int argc, char **argv)
         assert(watch_rtc_get_counter() == 5U * WATCH_RTC_SUBSECOND_HZ + 100U && !shadow_locked);
         mismatch_ssr = 3;
         assert(watch_rtc_get_counter() == UINT32_MAX && !shadow_locked);
+        RTC->SSR = 32767 - 100;
         assert(watch_rtc_get_subsecond() == 100U);
         rtc_subsecond = 32767U;
         assert(watch_rtc_get_counter() == 5U * WATCH_RTC_SUBSECOND_HZ + 32767U);
@@ -645,6 +657,25 @@ int main(int argc, char **argv)
     assert(watch_rtc_init_service() == HAL_OK && !watch_rtc_init_is_pending());
     assert(watch_rtc_is_synced() && rtc_seconds == 10921 && set_calls == calls);
     puts("PASS: staged LSE wait, late startup after timeout/tick wrap, automatic retry after shadow sync timeout and retained time.");
+    set_init_stuck = 1;
+    assert(watch_rtc_set_time(13, 24, 35) == 1);
+    assert(watch_rtc_get_counter() == UINT32_MAX);
+    set_init_stuck = 0;
+    set_sync_stuck = 1;
+    assert(watch_rtc_init_service() == HAL_TIMEOUT && !watch_rtc_init_is_pending());
+    assert(watch_rtc_get_time(&time) == HAL_ERROR);
+    set_sync_stuck = 0;
+    assert(watch_rtc_init_service() == HAL_OK && watch_rtc_is_synced());
+    assert(watch_rtc_get_time(&time) == HAL_OK && time.hours == 3 && time.minutes == 2 && time.seconds == 1);
+    assert(watch_rtc_get_counter() != UINT32_MAX && rtc_write_protected);
+
+    set_sync_stuck = 1;
+    assert(watch_rtc_set_time(13, 24, 35) == 1 && watch_rtc_get_counter() == UINT32_MAX);
+    set_sync_stuck = 0;
+    assert(watch_rtc_init_service() == HAL_OK && watch_rtc_is_synced());
+    assert(watch_rtc_get_time(&time) == HAL_OK && time.hours == 13 && time.minutes == 24 && time.seconds == 35);
+    assert(watch_rtc_get_counter() != UINT32_MAX && rtc_write_protected);
+    puts("PASS: runtime calibration timeouts recover calendar and tickless reads through the normal RTC service.");
     bounded_set_time_tests();
     {
         uint16_t day;

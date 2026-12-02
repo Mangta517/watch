@@ -169,8 +169,8 @@ uint8_t app_battery_log_ble_service(uint8_t ready, uint32_t now_ms)
         {
             return 1;
         }
-        /* 保留导出请求，等扫描发布实际槽数后再生成BEGIN。 */
-        if (s_ble.command == BATLOG_READ && status.state == APP_BATTERY_LOG_STARTING)
+        /* 等启动扫描完成，才能报告槽数或确认可清空。 */
+        if ((s_ble.command == BATLOG_READ || s_ble.command == BATLOG_CLEAR) && status.state == APP_BATTERY_LOG_STARTING)
         {
             return 0;
         }
@@ -186,6 +186,11 @@ uint8_t app_battery_log_ble_service(uint8_t ready, uint32_t now_ms)
         {
             s_ble.tx_length = (uint16_t)snprintf(s_ble.tx, sizeof(s_ble.tx), "BATLOG,STEPS,%u,%u\r\n",
                                                  (unsigned)status.step_slots, (unsigned)status.step_capacity);
+        }
+        /* 日志锁未建立时无法导出或清空；写入失败后仍可读取已扫描的记录。 */
+        else if ((s_ble.command == BATLOG_READ || s_ble.command == BATLOG_CLEAR) && status.can_clear == 0)
+        {
+            s_ble.tx_length = (uint16_t)snprintf(s_ble.tx, sizeof(s_ble.tx), "BATLOG,ERROR,UNAVAILABLE\r\n");
         }
         /* READ在日志区需要清空时直接回错误行，不进入导出。 */
         else if (s_ble.command == BATLOG_READ && status.state == APP_BATTERY_LOG_NEED_CLEAR)

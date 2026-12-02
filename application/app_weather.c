@@ -8,6 +8,7 @@
 #include <string.h>
 
 static app_weather_struct s_weather;
+static uint8_t s_weather_fresh;
 static char s_frame[32];
 static uint8_t s_length;
 static uint8_t s_overflow;
@@ -130,6 +131,7 @@ static void finish_frame(uint8_t terminated)
         s_weather.valid = 1;
         /* 新帧已覆盖，清除“EEPROM恢复的旧天气”标记。 */
         s_weather.cached = 0;
+        s_weather_fresh = 1;
     }
     /* 无论接受与否都清空在制帧长度，下一批字节重新拼帧。 */
     s_length = 0;
@@ -193,6 +195,15 @@ void app_weather_get_snapshot(app_weather_struct *snapshot)
     {
         *snapshot = s_weather;
     }
+}
+
+uint8_t app_weather_is_fresh(uint32_t now_ms)
+{
+    if ((uint32_t)(now_ms - s_weather.received_ms) >= 3600000)
+    {
+        s_weather_fresh = 0;
+    }
+    return s_weather_fresh;
 }
 
 void app_weather_restore(const app_weather_struct *snapshot)

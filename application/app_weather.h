@@ -25,6 +25,8 @@ void app_weather_reset_receive(void); /* 不清除最后一份有效天气。 */
 uint8_t app_weather_take_altitude(int16_t *altitude_m, uint32_t now_ms);
 /* LVGL任务内取当前快照；不跨任务加锁，NULL不处理。 */
 void app_weather_get_snapshot(app_weather_struct *snapshot);
+/* LVGL任务周期检查；过期后仅由下一帧有效手机天气重新置为新鲜。 */
+uint8_t app_weather_is_fresh(uint32_t now_ms);
 /* LVGL启动时恢复已校验的记录；已有手机天气时不覆盖，不恢复上次开机tick。 */
 void app_weather_restore(const app_weather_struct *snapshot);
 /* WMO天气码到显示文本的映射；未知码返回"UNKNOWN"，不修改快照。 */

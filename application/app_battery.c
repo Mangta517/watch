@@ -99,6 +99,32 @@ void app_battery_set_sleep_mode(uint8_t sleeping)
     s_sleep_mode = sleeping != 0;
 }
 
+uint32_t app_battery_wait_ms(uint32_t now_ms)
+{
+    uint32_t period_ms = APP_BATTERY_PERIOD_MS;
+    uint32_t elapsed_ms = now_ms - s_attempt_ms;
+
+    /* 启动及低压确认保持1s，常态熄屏才降至10s。 */
+    if (s_sleep_mode != 0 && s_startup_samples == APP_BATTERY_STARTUP_SAMPLES && s_low_samples == 0)
+    {
+        period_ms = APP_BATTERY_SLEEP_PERIOD_MS;
+    }
+    if (elapsed_ms >= period_ms)
+    {
+        return 0;
+    }
+    return period_ms - elapsed_ms;
+}
+
+uint32_t app_battery_low_wait_ms(uint32_t now_ms)
+{
+    if (s_low_samples == 0)
+    {
+        return UINT32_MAX;
+    }
+    return app_battery_wait_ms(now_ms);
+}
+
 /* 每轮采内部参考与电池各一次，连续三次失败才撤销显示快照。 */
 void app_battery_service(void)
 {
@@ -107,16 +133,9 @@ void app_battery_service(void)
     uint16_t raw = 0;                /* 本次 12 位 ADC 原始值，0~4095。 */
     uint32_t vdda_mv = 0;
     uint32_t read_started;           /* 采样开始时刻，仅用于诊断耗时。 */
-    uint32_t period_ms = APP_BATTERY_PERIOD_MS; /* 当轮周期，默认亮屏/启动档 1s。 */
     uint32_t filter_steps;           /* 本次需要推进的低通步数，按经过的秒数折算。 */
-    /* 启动及低压确认保持1s采样，常态熄屏才降至10s。 */
-    if (s_sleep_mode != 0 && s_startup_samples == APP_BATTERY_STARTUP_SAMPLES && s_low_samples == 0)
-    {
-        /* 熄屏且启动 8 帧已完成：周期放宽到 10s 一采。 */
-        period_ms = APP_BATTERY_SLEEP_PERIOD_MS;
-    }
-    /* 锁未建或距上次尝试不足一个周期时直接返回，本轮不做转换。 */
-    if (s_battery_mux == NULL || now - s_attempt_ms < period_ms)
+    /* 锁未建或未到采样时刻，本轮不做转换。 */
+    if (s_battery_mux == NULL || app_battery_wait_ms(now) != 0)
     {
         return;
     }

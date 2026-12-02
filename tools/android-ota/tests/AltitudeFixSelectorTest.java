@@ -202,6 +202,32 @@ public final class AltitudeFixSelectorTest
         }
     }
 
+    private static void lateGgaPairsAfterMslConversionFails()
+    {
+        AltitudeFixSelector<String> selector = new AltitudeFixSelector<>(false);
+        AltitudeFixSelector.Selected<String> fast = selector.onLocation(
+            sample("without-msl", 10000L, 10000L, 0L, 6.0f, true, 9.0f, false, Float.NaN), 10000L);
+        check(fast != null && Double.isNaN(fast.nmeaAltitudeM));
+        check(selector.useNmeaFallback("with-msl"::equals, 10020L) == null);
+        AltitudeFixSelector.Selected<String> paired = selector.onNmea(gga(42.0), 0L, 10050L);
+        check(paired != null && paired.sample == fast.sample && paired.nmeaAltitudeM == 42.0);
+        AltitudeFixSelector.Selected<String> provided = selector.onLocation(
+            sample("with-msl", 14000L, 14000L, 0L, 6.0f, true, 9.0f, false, Float.NaN), 14000L);
+        check(provided != null && Double.isNaN(provided.nmeaAltitudeM));
+    }
+
+    private static void rejectedDeadlineFixLeavesFreshCandidates()
+    {
+        AltitudeFixSelector<String> selector = new AltitudeFixSelector<>(false);
+        selector.onLocation(sample("second", 29000L, 29000L, 0L, 6.0f, true, 16.0f, false, Float.NaN), 29000L);
+        AltitudeFixSelector.Selected<String> fast = selector.onLocation(
+            sample("first", 29900L, 29900L, 0L, 6.0f, true, 9.0f, false, Float.NaN), 29900L);
+        check(fast != null && "first".equals(selector.onTimeout(30000L).sample.payload));
+        selector.reject(fast, 30000L);
+        check("second".equals(selector.onTimeout(30000L).sample.payload));
+        check(selector.onTimeout(37001L) == null);
+    }
+
     public static void main(String[] args)
     {
         stationaryWithoutSpeedSucceedsImmediately();
@@ -216,6 +242,8 @@ public final class AltitudeFixSelectorTest
         movementRestartsConvergence();
         expiredBestFallsBackToFreshPairedCandidate();
         progressivelyWorseAccuracyDoesNotReplaceBest();
+        lateGgaPairsAfterMslConversionFails();
+        rejectedDeadlineFixLeavesFreshCandidates();
         System.out.println("AltitudeFixSelectorTest: OK");
     }
 }
