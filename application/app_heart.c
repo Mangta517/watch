@@ -18,6 +18,10 @@
 #define APP_HEART_WARMUP_MS        1000
 #define APP_HEART_MAX_GAP_MS       120 /* 长时间缺采样后重新建立滤波与周期 */
 #define APP_HEART_STALE_MS         250
+#define APP_HEART_FAULT_TIMEOUT_MS 500 /* 无有效原始帧的停测门限，独立于UI新鲜度。 */
+#define APP_HEART_AUTO_WINDOW_MS   5000
+#define APP_HEART_AUTO_MAX_MS      8000
+#define APP_HEART_SPORT_PERIOD_MS  10000
 #define APP_HEART_MIN_BEAT_MS      300  /* 200 BPM */
 #define APP_HEART_MAX_BEAT_MS      1500 /* 40 BPM */
 #define APP_HEART_BEAT_TIMEOUT     2500
@@ -98,18 +102,16 @@ static SemaphoreHandle_t heart_mutex;
 static app_heart_struct heart_data;
 static heart_detector_struct detector;
 static uint8_t requested; /* UI最近一次手动启动/停止请求，1为要求测量。 */
-static uint8_t running; /* 器件当前是否处于已启动测量状态。 */
-static volatile uint8_t s_stop_pending; /* 停测写失败，等待重试待机。 */
+static uint8_t running; /* sensor置位后启动器件，停止后清零。 */
+static volatile uint8_t s_stop_idle; /* 持快照锁更新，Tickless只读取此字节。 */
+static uint8_t s_stop_pending; /* 停测写失败，等待重试待机。 */
 static uint32_t s_stop_retry_ms; /* 上次失败的停测时刻(ms)。 */
-#define APP_HEART_SLEEP_TIMEOUT_MS 10000
-#define APP_HEART_SLEEP_NO_SIGNAL_MS 3000
 #define APP_HEART_STORE_BASE       0xF0
 #define APP_HEART_STORE_BYTES      8
 #define APP_HEART_STORE_RETRY_MS   1000
 static const uint32_t heart_auto_periods_ms[2] = {600000, 60000};
-static uint32_t s_sleep_no_signal_ms; /* 仅由sensor任务更新，累计后台有效读数中的无信号时间。 */
-static uint8_t s_sleep_mode, s_sleep_active; /* 熄屏模式；后台自动测量窗口是否进行中。 */
-static uint8_t s_sport_mode, s_sport_failed; /* 运动模式；运动模式下启动失败锁存。 */
+static uint8_t s_auto_active; /* 日常和SPORT共用的自动测量窗口。 */
+static uint8_t s_sport_mode, s_sport_failed; /* 运动模式及其停测故障锁存。 */
 static app_heart_auto_interval s_auto_interval = APP_HEART_AUTO_INTERVAL_10MIN;
 static uint8_t s_store_dirty; /* 与周期请求一起由heart_mutex保护。 */
 static struct
@@ -127,7 +129,7 @@ static struct
         HEART_STORE_VERIFY
     } phase;
 } s_store; /* 仅sensor任务推进EEPROM事务；两个8字节槽共享末页。 */
-static uint32_t s_sleep_cycle_ms, s_sleep_started_ms; /* 后台周期起点与本轮窗口起点，单位ms。 */
+static uint32_t s_auto_cycle_ms, s_auto_started_ms; /* 周期相位与本轮测量起点，单位ms。 */
 static uint32_t poll_tick; /* 上一次进入PPG读取的tick，用于30ms节流。 */
 static uint32_t good_tick; /* 最近一次成功读到原始值的tick。 */
 static app_heart_sample_struct heart_samples[APP_HEART_SAMPLE_COUNT]; /* 待导出原始波形环形队列。 */
@@ -135,6 +137,12 @@ static uint16_t sample_head; /* 环形队列队头下标。 */
 static uint16_t sample_count; /* 队列中有效样本条数。 */
 static uint16_t sample_sequence; /* 样本序号，随每次成功读数递增。 */
 static uint32_t sample_start_tick; /* 本轮测量起点，用于样本相对时间。 */
+
+/* 调用方持有heart_mutex；待机写失败期间仍禁止STOP。 */
+static void heart_update_stop_idle(void)
+{
+    s_stop_idle = running == 0 && s_stop_pending == 0 && s_auto_active == 0 && requested == 0 && s_sport_mode == 0;
+}
 
 /* 写快照锁；last_bpm是本次开机最近有效值，无新有效BPM时沿用旧值，供熄屏桌面显示。 */
 static void heart_publish(const app_heart_struct *data)
@@ -165,11 +173,15 @@ static void heart_publish(const app_heart_struct *data)
 static em7028_result heart_stop(void)
 {
     em7028_result result = em7028_stop(); /* 当拍关闭照明并尝试让EM7028进入待机。 */
+    xSemaphoreTake(heart_mutex, portMAX_DELAY);
+    running = 0;
     if (result != EM7028_OK)
     {
         s_stop_retry_ms = HAL_GetTick();
     }
     s_stop_pending = result != EM7028_OK;
+    heart_update_stop_idle();
+    xSemaphoreGive(heart_mutex);
     return result;
 }
 
@@ -180,25 +192,23 @@ static void heart_fail(app_heart_struct *data)
     /* 把故障种类、寄存器、值上报诊断模块。 */
     app_diag_heart_fault((uint8_t)data->fault.kind, data->fault.reg, data->fault.value);
     (void)heart_stop();
-    /* 标记测量已停止。 */
-    running = 0;
     /* 清空对外BPM，并把状态置为错误。 */
     data->bpm = 0;
     data->state = APP_HEART_ERROR;
     /* 取快照锁后同步内部状态。 */
     xSemaphoreTake(heart_mutex, portMAX_DELAY);
-    if (s_sleep_mode == 0 && s_sport_mode == 0)
+    if (s_sport_mode == 0)
     {
-        /* 普通亮屏模式下，故障同时撤销UI的手动启动请求。 */
+        /* 日常模式故障停测后，允许重新提交手动START。 */
         requested = 0;
     }
-    /* 结束后台自动窗口标记。 */
-    s_sleep_active = 0;
+    s_auto_active = 0;
     s_sport_failed = s_sport_mode; /* 运动期间故障停测，重新切换模式后才重试。 */
     /* 丢弃尚未导出的原始样本队列。 */
     sample_head = sample_count = 0;
     /* 用带错误状态的本次结果覆盖共享快照。 */
     heart_data = *data;
+    heart_update_stop_idle();
     /* 释放快照锁。 */
     xSemaphoreGive(heart_mutex);
 }
@@ -906,6 +916,7 @@ void app_heart_init(void)
         s_store.retry_pending = 1;
         s_store.retry_ms = HAL_GetTick();
     }
+    s_auto_cycle_ms = HAL_GetTick();
     /* 恢复周期后再发布快照互斥锁，供后续跨任务读写heart_data。 */
     heart_mutex = xSemaphoreCreateMutex();
     if (heart_mutex == NULL)
@@ -913,26 +924,8 @@ void app_heart_init(void)
         Error_Handler();
         return;
     }
-}
-
-/* 亮/熄屏切换都把自动周期起点对齐到此刻，并清空样本队列，不把亮屏手动波形留到熄屏后导出。 */
-void app_heart_set_sleep_mode(uint8_t sleeping)
-{
-    if (heart_mutex == NULL)
-    {
-        /* 锁尚未创建：此时无共享状态可写，直接返回。 */
-        return;
-    }
-    /* 取快照锁，独占模式与队列状态。 */
     xSemaphoreTake(heart_mutex, portMAX_DELAY);
-    /* 记录当前亮/熄屏模式。 */
-    s_sleep_mode = sleeping;
-    /* 任何亮熄屏切换都结束在途后台窗口。 */
-    s_sleep_active = 0;
-    s_sleep_cycle_ms = HAL_GetTick(); /* 从本次亮熄屏切换起等待完整的所选周期。 */
-    /* 丢弃旧样本，避免亮屏手动波形串到熄屏导出。 */
-    sample_head = sample_count = 0;
-    /* 释放快照锁。 */
+    heart_update_stop_idle();
     xSemaphoreGive(heart_mutex);
 }
 
@@ -947,7 +940,10 @@ void app_heart_set_auto_interval(app_heart_auto_interval interval)
     if (s_auto_interval != interval)
     {
         s_auto_interval = interval;
-        s_sleep_cycle_ms = HAL_GetTick();
+        if (s_sport_mode == 0)
+        {
+            s_auto_cycle_ms = HAL_GetTick();
+        }
         s_store_dirty = 1;
     }
     else if (s_store.loaded == 0)
@@ -970,56 +966,47 @@ app_heart_auto_interval app_heart_get_auto_interval(void)
     return interval;
 }
 
-/* 0表示本轮有工作，UINT32_MAX表示当前无后台期限。 */
+/* 0表示本轮有工作，UINT32_MAX表示当前没有可运行的测量。 */
 uint32_t app_heart_sleep_wait_ms(void)
 {
-    uint8_t sleep_mode; /* 当前亮/熄屏模式副本。 */
-    uint8_t sleep_active; /* 后台窗口是否进行中。 */
-    uint32_t cycle_ms; /* 后台周期起点副本，单位ms。 */
-    uint32_t period_ms;
-    uint32_t elapsed_ms;
-
-    /* 与UI更新周期起点使用同一把锁；在途采样/关闭仍须由sensor完成。 */
+    uint32_t wait_ms = 0;
+    uint32_t period_ms, elapsed_ms, now;
     if (heart_mutex == NULL)
     {
-        /* 锁未建：只能看无锁的在途标志，有测量或待停就返回1。 */
-        if (running != 0 || s_stop_pending != 0)
-        {
-            return 0;
-        }
         return UINT32_MAX;
     }
-    /* 锁内一次性取模式、窗口、周期和起点副本。 */
     xSemaphoreTake(heart_mutex, portMAX_DELAY);
-    sleep_mode = s_sleep_mode;
-    sleep_active = s_sleep_active;
-    period_ms = heart_auto_periods_ms[s_auto_interval];
-    cycle_ms = s_sleep_cycle_ms;
-    /* 释放快照锁，后续判断不再持锁。 */
-    xSemaphoreGive(heart_mutex);
+    now = HAL_GetTick();
     if (s_stop_pending != 0)
     {
-        /* 只在重试到期时唤醒总线，冷却期间允许其他设备采样或休眠。 */
-        cycle_ms = s_stop_retry_ms;
         period_ms = APP_HEART_STOP_RETRY_MS;
+        elapsed_ms = now - s_stop_retry_ms;
     }
-    else if (running != 0 || sleep_active != 0)
+    else if (running != 0 || s_auto_active != 0 || (requested != 0 && s_sport_mode == 0))
     {
-        /* 在途测量、待停或后台窗口进行中：sensor本轮需继续处理。 */
+        xSemaphoreGive(heart_mutex);
         return 0;
     }
-    else if (sleep_mode == 0)
+    else if (s_sport_failed != 0)
     {
-        /* 亮屏：没有待收尾的后台测量。 */
+        xSemaphoreGive(heart_mutex);
         return UINT32_MAX;
     }
-    elapsed_ms = HAL_GetTick() - cycle_ms;
-    if (elapsed_ms >= period_ms)
+    else
     {
-        /* 所选周期到期，需要开始后台测量窗口。 */
-        return 0;
+        period_ms = heart_auto_periods_ms[s_auto_interval];
+        if (s_sport_mode != 0)
+        {
+            period_ms = APP_HEART_SPORT_PERIOD_MS;
+        }
+        elapsed_ms = now - s_auto_cycle_ms;
     }
-    return period_ms - elapsed_ms;
+    if (elapsed_ms < period_ms)
+    {
+        wait_ms = period_ms - elapsed_ms;
+    }
+    xSemaphoreGive(heart_mutex);
+    return wait_ms;
 }
 
 uint8_t app_heart_sleep_pending(void)
@@ -1027,9 +1014,15 @@ uint8_t app_heart_sleep_pending(void)
     return app_heart_sleep_wait_ms() == 0;
 }
 
-/* 运动模式强制连续测量并覆盖手动请求；样本队列同样清空(运动期间不导出原始波形)。 */
+uint8_t app_heart_is_stop_idle(void)
+{
+    return s_stop_idle;
+}
+
+/* SPORT覆盖手动请求；接续已开始的窗口，退出后从切换时刻恢复日常周期。 */
 void app_heart_set_sport_mode(uint8_t enabled)
 {
+    uint32_t now;
     if (heart_mutex == NULL)
     {
         /* 锁未创建时无法写入模式，直接返回。 */
@@ -1037,51 +1030,31 @@ void app_heart_set_sport_mode(uint8_t enabled)
     }
     /* 取快照锁后切换运动模式。 */
     xSemaphoreTake(heart_mutex, portMAX_DELAY);
-    s_sport_mode = enabled;
-    /* 每次切换都清除上次运动失败锁存，允许重新尝试启动。 */
-    s_sport_failed = 0;
-    /* 丢弃旧样本，运动期间不导出原始波形。 */
-    sample_head = sample_count = 0;
+    if (s_sport_mode != (enabled != 0))
+    {
+        s_sport_mode = enabled != 0;
+        now = HAL_GetTick();
+        s_auto_cycle_ms = now;
+        if (s_sport_mode != 0)
+        {
+            s_auto_cycle_ms -= APP_HEART_SPORT_PERIOD_MS; /* 首轮立即到期。 */
+            if (s_auto_active != 0)
+            {
+                s_auto_cycle_ms = s_auto_started_ms;
+            }
+        }
+        s_sport_failed = 0;
+        sample_head = sample_count = 0;
+        heart_update_stop_idle();
+    }
     /* 释放快照锁。 */
     xSemaphoreGive(heart_mutex);
 }
 
-/* 后台自动窗口收尾：有效结果转成last_bpm，当拍尝试关闭照明/HRS。 */
-static void heart_finish_sleep(app_heart_struct *data)
-{
-    em7028_result result;
-    if (data->state == APP_HEART_VALID)
-    {
-        /* 窗口结束前有有效结果：转存为最近有效BPM，供熄屏桌面沿用。 */
-        data->last_bpm = data->bpm;
-    }
-    result = heart_stop();
-    /* 标记测量已结束。 */
-    running = 0;
-    /* 锁内清除后台窗口进行标记。 */
-    xSemaphoreTake(heart_mutex, portMAX_DELAY);
-    s_sleep_active = 0;
-    xSemaphoreGive(heart_mutex);
-    if (result != EM7028_OK)
-    {
-        /* 停测失败：BPM清零、状态置错误，并刷新故障快照。 */
-        data->bpm = 0;
-        data->state = APP_HEART_ERROR;
-        em7028_get_fault(&data->fault);
-    }
-    else if (data->state != APP_HEART_VALID)
-    {
-        /* 停测成功但窗口内无有效结果：对外按无信号收尾。 */
-        data->bpm = 0;
-        data->state = APP_HEART_NO_SIGNAL;
-    }
-    /* 把收尾结果发布到共享快照。 */
-    heart_publish(data);
-}
-
-/* UI只提交手动请求(START/STOP)，实际开关器件由sensor下一轮service完成。 */
+/* UI提交START/STOP，实际开关器件由sensor下一轮service完成。 */
 void app_heart_set_enabled(uint8_t enabled)
 {
+    uint32_t period_ms, elapsed_ms;
     if (heart_mutex == NULL)
     {
         /* 锁未创建时无法提交请求，直接返回。 */
@@ -1089,19 +1062,28 @@ void app_heart_set_enabled(uint8_t enabled)
     }
     /* 取快照锁后记录UI的启动/停止意图。 */
     xSemaphoreTake(heart_mutex, portMAX_DELAY);
-    requested = enabled != 0;
-    /* 新请求从空样本队列开始。 */
-    sample_head = sample_count = 0;
+    if (s_sport_mode == 0)
+    {
+        if (enabled == 0 && (requested != 0 || s_auto_active != 0))
+        {
+            /* 跳过手动或在途窗口已盖住的周期点，STOP后不在同一拍自动重启。 */
+            period_ms = heart_auto_periods_ms[s_auto_interval];
+            elapsed_ms = HAL_GetTick() - s_auto_cycle_ms;
+            s_auto_cycle_ms += elapsed_ms / period_ms * period_ms;
+        }
+        requested = enabled != 0;
+        s_auto_active = 0;
+        sample_head = sample_count = 0;
+        heart_update_stop_idle();
+    }
     /* 释放快照锁。 */
     xSemaphoreGive(heart_mutex);
 }
 
-/* 展示口径在这里统一推导，UI不必自己组合这些标志：
- * enabled按运动/熄屏窗口覆盖；有请求但sensor尚未启动时先显示MEASURING；
- * 亮屏且未在测量归OFF；VALID超过APP_HEART_STALE_MS未刷新结果降级为NO_SIGNAL。 */
+/* 日常手动请求或自动窗口算启用；SPORT仅在测量窗口内显示为启用。 */
 void app_heart_get_snapshot(app_heart_struct *heart)
 {
-    uint8_t sleeping; /* 1表示熄屏且非运动模式，决定是否套用后台显示口径。 */
+    uint8_t stop_pending;
     if (heart == NULL)
     {
         /* 无输出缓冲：不写任何数据直接返回。 */
@@ -1117,33 +1099,21 @@ void app_heart_get_snapshot(app_heart_struct *heart)
     /* 锁内拷贝共享快照与模式标志。 */
     xSemaphoreTake(heart_mutex, portMAX_DELAY);
     *heart = heart_data;
-    /* 默认启用标志取UI手动请求。 */
-    heart->enabled = requested;
-    if (s_sport_mode != 0)
-    {
-        /* 运动模式覆盖手动请求：未锁存失败即视为启用。 */
-        heart->enabled = s_sport_failed == 0;
-    }
-    else if (s_sleep_mode != 0)
-    {
-        /* 熄屏时只在后台窗口进行中显示启用。 */
-        heart->enabled = s_sleep_active;
-    }
-    /* 只有熄屏且非运动模式才按“睡眠”口径处理显示。 */
-    sleeping = s_sleep_mode != 0 && s_sport_mode == 0;
+    heart->enabled = s_auto_active != 0 || (requested != 0 && s_sport_mode == 0);
+    stop_pending = s_stop_pending;
     /* 释放快照锁。 */
     xSemaphoreGive(heart_mutex);
-    if (heart->enabled != 0 && s_stop_pending == 0 && (heart->state == APP_HEART_OFF || heart->state == APP_HEART_ERROR))
+    if (heart->enabled != 0 && stop_pending == 0 && (heart->state == APP_HEART_OFF || heart->state == APP_HEART_ERROR))
     {
         heart->state = APP_HEART_MEASURING; /* 启动请求可能正在等待 sensor 任务处理 */
     }
-    if (sleeping == 0 && heart->enabled == 0 && heart->state != APP_HEART_ERROR)
+    if (heart->enabled == 0 && heart->state != APP_HEART_ERROR)
     {
-        /* 亮屏且未启用：对外显示关闭并清空BPM。 */
+        /* 间隔期显示关闭，只保留最近一次有效心率。 */
         heart->bpm = 0;
         heart->state = APP_HEART_OFF;
     }
-    if ((sleeping == 0 || heart->enabled != 0) && heart->state == APP_HEART_VALID &&
+    if (heart->state == APP_HEART_VALID &&
         (uint32_t)(HAL_GetTick() - heart->sample_ms) > APP_HEART_STALE_MS)
     {
         /* 有效值超过250ms未刷新：降级为无信号并清空BPM。 */
@@ -1177,17 +1147,15 @@ uint16_t app_heart_read_samples(app_heart_sample_struct *samples, uint16_t size)
     return count;
 }
 
-/* sensor每轮调用，顺序固定：补做未完成的待机→按运动/熄屏/请求定使能→后台窗口超时收尾→
- * 停测或启动→按APP_HEART_POLL_MS下限读PPG并估算。返回1表示本轮访问了PPG总线。 */
+/* sensor每轮调用：补做待机→计算自动窗口和手动请求→启停或限速读取PPG。 */
 uint8_t app_heart_service(void)
 {
     app_heart_struct data;
     em7028_result result;
     uint16_t raw;
     uint32_t now; /* 取得快照锁后读取本轮时间基准，单位ms。 */
-    uint32_t elapsed;
-    uint8_t enabled, sleep_active;
-    uint32_t sleep_started_ms;
+    uint32_t elapsed, period_ms;
+    uint8_t enabled, manual, start_needed;
     uint32_t read_started;
     if (heart_mutex == NULL)
     {
@@ -1207,42 +1175,49 @@ uint8_t app_heart_service(void)
     /* 锁内推导本轮是否应测量，并取一份共享快照副本。 */
     xSemaphoreTake(heart_mutex, portMAX_DELAY);
     now = HAL_GetTick(); /* 取得锁后再取时刻，避免UI刚更新的周期起点晚于now。 */
-    enabled = requested;
+    manual = requested != 0 && s_sport_mode == 0;
+    period_ms = heart_auto_periods_ms[s_auto_interval];
     if (s_sport_mode != 0)
     {
-        /* 运动模式强制连续测量，失败锁存时暂停。 */
-        enabled = s_sport_failed == 0;
+        period_ms = APP_HEART_SPORT_PERIOD_MS;
     }
-    else if (s_sleep_mode != 0)
+    if (s_auto_active != 0)
     {
-        if (s_sleep_active == 0 && (uint32_t)(now - s_sleep_cycle_ms) >= heart_auto_periods_ms[s_auto_interval])
+        elapsed = now - s_auto_started_ms;
+        /* 低心率需要跨过更多采样时间才能凑齐三个稳定间隔，仍在判定时允许延长。 */
+        if (elapsed >= APP_HEART_AUTO_MAX_MS ||
+            (elapsed >= APP_HEART_AUTO_WINDOW_MS && heart_data.state != APP_HEART_MEASURING))
         {
-            /* 所选周期到期：开启一轮后台窗口并记录起点。 */
-            s_sleep_cycle_ms = s_sleep_started_ms = now;
-            s_sleep_active = 1;
+            s_auto_active = 0;
         }
-        /* 熄屏时启用状态只由后台窗口决定。 */
-        enabled = s_sleep_active;
     }
-    /* 拷贝共享快照作为本轮处理的基础。 */
-    data = heart_data;
-    sleep_active = s_sleep_active != 0 && s_sleep_mode != 0 && s_sport_mode == 0;
-    sleep_started_ms = s_sleep_started_ms;
-    /* 释放快照锁。 */
-    xSemaphoreGive(heart_mutex);
-    if (sleep_active != 0 && (uint32_t)(now - sleep_started_ms) >= APP_HEART_SLEEP_TIMEOUT_MS)
+    else
     {
-        /* 后台窗口已满10秒：无论是否得到有效值都在本拍收尾停测。 */
-        heart_finish_sleep(&data);
-        return 1;
+        elapsed = now - s_auto_cycle_ms;
+        if (s_sport_failed == 0 && elapsed >= period_ms)
+        {
+            /* 保持固定相位，手动测量或迟到的服务不补开旧窗口。 */
+            s_auto_cycle_ms += elapsed / period_ms * period_ms;
+            s_auto_started_ms = now;
+            s_auto_active = manual == 0;
+        }
     }
+    enabled = manual != 0 || s_auto_active != 0;
+    start_needed = enabled != 0 && running == 0;
+    if (start_needed != 0)
+    {
+        /* 先禁止STOP，再放锁启动。UI在配置期间提交STOP也不能提前释放深睡限制。 */
+        running = 1;
+    }
+    data = heart_data;
+    heart_update_stop_idle();
+    xSemaphoreGive(heart_mutex);
     if (enabled == 0)
     {
         if (running != 0)
         {
             /* 由启用转为停用且仍在运行：本拍停测并关闭照明/HRS。 */
             result = heart_stop();
-            running = 0;
             data.bpm = 0;
             if (result == EM7028_OK)
             {
@@ -1253,9 +1228,6 @@ uint8_t app_heart_service(void)
             {
                 /* 停测失败：对外状态置错误。 */
                 data.state = APP_HEART_ERROR;
-            }
-            if (result != EM7028_OK)
-            {
                 /* 刷新失败对应的器件故障快照。 */
                 em7028_get_fault(&data.fault);
             }
@@ -1266,7 +1238,7 @@ uint8_t app_heart_service(void)
         /* 本来就没在测量：本轮无总线动作。 */
         return 0;
     }
-    if (running == 0)
+    if (start_needed != 0)
     {
         /* 需要测量但尚未启动：本拍启动器件。 */
         result = em7028_start();
@@ -1278,20 +1250,23 @@ uint8_t app_heart_service(void)
             heart_fail(&data);
             return 1;
         }
-        /* 新一轮测量清空滤波、峰值和无信号累计。 */
+        /* 新一轮测量清空滤波和峰值。 */
         memset(&detector, 0, sizeof(detector));
-        s_sleep_no_signal_ms = 0;
         /* 清空对外结果，状态置测量中。 */
         memset(&data, 0, sizeof(data));
         data.state = APP_HEART_MEASURING;
         /* I2C 启动完成后再取时刻，对齐首次轮询和波形时间基准。 */
         now = HAL_GetTick();
+        xSemaphoreTake(heart_mutex, portMAX_DELAY);
+        if (s_auto_active != 0)
+        {
+            s_auto_started_ms = now;
+        }
+        xSemaphoreGive(heart_mutex);
         poll_tick = now;
         good_tick = now;
         sample_start_tick = now;
         sample_sequence = 0;
-        /* 标记测量已运行。 */
-        running = 1;
         heart_publish(&data);
         return 1;
     }
@@ -1315,10 +1290,9 @@ uint8_t app_heart_service(void)
     result = em7028_read_raw(&raw);
     /* 上报本次读结果与耗时。 */
     app_diag_sensor_record(APP_DIAG_HEART, (uint8_t)result, (uint32_t)result, read_started);
-    /* 短暂 NACK/跨更新只丢弃本帧；连续 250ms 无有效读数才关闭测量。 */
-    if (result != EM7028_OK && (uint32_t)(now - good_tick) > APP_HEART_STALE_MS)
+    /* 短暂NACK或跨更新只丢帧，持续超过500ms无有效原始帧才故障停测。 */
+    if (result != EM7028_OK && (uint32_t)(now - good_tick) > APP_HEART_FAULT_TIMEOUT_MS)
     {
-        /* 超过250ms没有有效读数：按故障停测。 */
         heart_fail(&data);
         return 1;
     }
@@ -1335,20 +1309,7 @@ uint8_t app_heart_service(void)
         }
         /* 更新最近有效读数时刻。 */
         good_tick = now;
-        /* 无信号需连续确认，采样断档、预热或有脉搏候选时从头累计。 */
-        if (data.state != APP_HEART_NO_SIGNAL)
-        {
-            s_sleep_no_signal_ms = 0;
-        }
         heart_process(raw, now, elapsed, &data);
-        if (sleep_active != 0 && data.state == APP_HEART_NO_SIGNAL && elapsed <= APP_HEART_MAX_GAP_MS)
-        {
-            s_sleep_no_signal_ms += elapsed;
-        }
-        else
-        {
-            s_sleep_no_signal_ms = 0;
-        }
         if (APP_DEBUG_TELEMETRY != 0)
         {
             app_heart_sample_struct sample;
@@ -1361,9 +1322,9 @@ uint8_t app_heart_service(void)
             sample.interval_ms = data.interval_ms;
             sample.state = data.state;
             sample.sequence = sample_sequence++;
-            /* 只在亮屏手动测量时保留波形；UART发送时不占快照锁。 */
+            /* 只保留手动测量的波形；亮灭屏时仍沿用同一条采样序列。 */
             xSemaphoreTake(heart_mutex, portMAX_DELAY);
-            if (requested != 0 && s_sleep_mode == 0 && s_sport_mode == 0)
+            if (requested != 0 && s_sport_mode == 0)
             {
                 if (sample_count == APP_HEART_SAMPLE_COUNT)
                 {
@@ -1377,16 +1338,6 @@ uint8_t app_heart_service(void)
             }
             xSemaphoreGive(heart_mutex);
         }
-    }
-    /* 采样期间UI可能切入运动模式；按当前模式决定是否结束后台窗口。 */
-    xSemaphoreTake(heart_mutex, portMAX_DELAY);
-    sleep_active = s_sleep_active != 0 && s_sleep_mode != 0 && s_sport_mode == 0;
-    xSemaphoreGive(heart_mutex);
-    if (sleep_active != 0 && (data.state == APP_HEART_VALID || s_sleep_no_signal_ms >= APP_HEART_SLEEP_NO_SIGNAL_MS))
-    {
-        /* 后台窗口已有结果，或持续无信号，关灯并沿用原待机重试。 */
-        heart_finish_sleep(&data);
-        return 1;
     }
     /* 发布本轮测量结果。 */
     heart_publish(&data);

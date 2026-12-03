@@ -18,6 +18,7 @@
 ***/
 #include "app_tickless.h"
 #include "app_task.h"
+#include "app_heart.h"
 #include "app_reset.h"
 #include "watch_rtc.h"
 #include "lcd.h"
@@ -63,7 +64,8 @@ extern __IO uint32_t uwTick;
 static uint8_t app_tickless_stop_allowed(void)
 {
     return APP_TICKLESS_ENABLE_STOP != 0 && app_task_is_screen_off() != 0 &&
-           lcd_is_stop_idle() != 0 && kt6368a_is_stop_idle() != 0 && battery_adc_is_stop_idle() != 0;
+           lcd_is_stop_idle() != 0 && kt6368a_is_stop_idle() != 0 &&
+           battery_adc_is_stop_idle() != 0 && app_heart_is_stop_idle() != 0;
 }
 
 /* STOP醒来后把系统时钟切回84MHz PLL：STOP唤醒后硬件先以HSI运行，RCC配置保留。

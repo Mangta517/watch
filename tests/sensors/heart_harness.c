@@ -160,6 +160,7 @@ em7028_result em7028_start(void)
 {
     assert(locked == 0);
     ++starts;
+    assert(app_heart_is_stop_idle() == 0);
     tick += start_delay_ms;
     running = start_result == EM7028_OK;
     chip_sampling = running;
@@ -535,145 +536,106 @@ static void recovery_tests(void)
 static void sport_tests(void)
 {
     app_heart_struct heart;
-    app_heart_sample_struct samples[2];
-    unsigned elapsed, before, valid = 0;
-    app_heart_set_enabled(0);
-    app_heart_service();
-    app_heart_set_sport_mode(1);
-    app_heart_service();
-    assert(running != 0);
-    before = reads;
-    for (elapsed = 10; elapsed <= 60000; elapsed += 10)
-    {
-        tick += 10;
-        raw = (uint16_t)(2000.0f + 80.0f * sinf((float)elapsed * 90.0f * 6.2831853f / 60000.0f));
-        app_heart_service();
-        app_heart_get_snapshot(&heart);
-        assert(running != 0 && heart.enabled != 0);
-        if (heart.state == APP_HEART_VALID)
-        {
-            ++valid;
-        }
-    }
-    assert(reads - before == 2000 && valid > 1000);
-    assert(heart.bpm >= 86 && heart.bpm <= 94);
-    assert(app_heart_read_samples(samples, 2) == 0);
-    app_heart_set_sport_mode(0);
-    app_heart_service();
-    assert(running == 0);
-    app_heart_set_enabled(1);
-    app_heart_service();
-    app_heart_set_sport_mode(1);
-    app_heart_set_sport_mode(0);
-    app_heart_service();
-    assert(running != 0); /* 退出运动模式恢复原手动请求。 */
-    app_heart_set_enabled(0);
-    app_heart_service();
-    start_result = EM7028_ERROR;
-    app_heart_set_sport_mode(1);
-    app_heart_service();
-    before = starts;
-    start_result = EM7028_OK;
-    for (elapsed = 0; elapsed < 20; ++elapsed)
-    {
-        tick += 10;
-        app_heart_service();
-    }
-    app_heart_get_snapshot(&heart);
-    assert(starts == before && heart.state == APP_HEART_ERROR && heart.enabled == 0);
-    app_heart_set_sport_mode(0);
-    app_heart_set_sport_mode(1);
-    app_heart_service();
-    assert(running != 0 && starts == before + 1);
-    app_heart_set_sport_mode(0);
-    app_heart_service();
-    puts("PASS: sport PPG continuously reads every 30ms for 60s, suppresses BLE queue, restores manual request and latches faults until retry.");
-}
+    app_heart_sample_struct sample;
+    uint32_t phase_ms, elapsed;
+    unsigned starts_before, stops_before, reads_before;
 
-static void sleep_tests(void)
-{
-    app_heart_struct heart;
-    app_heart_sample_struct samples[2];
-    uint32_t elapsed, cycle_ms;
-    unsigned before;
-    stop_result = start_result = read_result = EM7028_OK;
     app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_10MIN);
-    app_heart_set_enabled(1);
-    app_heart_service();
-    tick = UINT32_MAX - 1000;
-    app_heart_set_sleep_mode(1);
-    app_heart_service();
-    assert(running == 0 && app_heart_sleep_pending() == 0);
-    before = reads;
-    tick += 599999;
-    app_heart_service();
-    assert(running == 0 && reads == before);
-    ++tick;
-    assert(app_heart_sleep_pending() != 0);
-    app_heart_service();
-    assert(running != 0);
-    cycle_ms = tick;
-    raw = 2000;
-    for (elapsed = 20; elapsed <= 10000 && running != 0; elapsed += 20)
-    {
-        tick += 20;
-        app_heart_service();
-    }
-    assert(elapsed >= 5500 && elapsed <= 5700);
-    app_heart_get_snapshot(&heart);
-    assert(running == 0 && heart.enabled == 0 && heart.state == APP_HEART_NO_SIGNAL);
-    assert(app_heart_sleep_pending() == 0 && app_heart_read_samples(samples, 2) == 0);
-    tick = cycle_ms + 599999;
-    assert(app_heart_sleep_pending() == 0);
-    ++tick;
-    app_heart_service();
-    assert(running != 0);
-    for (elapsed = 20; elapsed <= 10000 && running != 0; elapsed += 20)
-    {
-        tick += 20;
-        raw = (uint16_t)(2000.0f + 80.0f * sinf((float)elapsed * 90.0f * 6.2831853f / 60000.0f));
-        app_heart_service();
-    }
-    app_heart_get_snapshot(&heart);
-    assert(running == 0 && elapsed < 10000 && heart.state == APP_HEART_VALID);
-    assert(heart.bpm >= 86 && heart.bpm <= 94 && heart.enabled == 0);
-    assert(app_heart_read_samples(samples, 2) == 0);
-    tick += 5000;
-    app_heart_get_snapshot(&heart);
-    assert(heart.state == APP_HEART_VALID); /* 自动结果保留到下一轮，不当作实时流。 */
-    app_heart_set_sleep_mode(0);
-    app_heart_service();
-    app_heart_get_snapshot(&heart);
-    assert(running != 0 && heart.enabled != 0); /* 恢复进入熄屏前的手动请求。 */
-    app_heart_set_sleep_mode(1);
-    app_heart_service();
-    start_result = EM7028_ERROR;
     tick += 600000;
     app_heart_service();
-    assert(running == 0 && app_heart_sleep_pending() == 0);
-    start_result = EM7028_OK;
-    app_heart_set_sleep_mode(0);
+    assert(chip_sampling != 0);
+    starts_before = starts;
+    stops_before = stops;
+    phase_ms = tick;
+    tick += 2000;
+    app_heart_set_sport_mode(1);
+    app_heart_service();
+    assert(starts == starts_before && stops == stops_before && app_heart_is_stop_idle() == 0);
+
+    tick = phase_ms + 7999;
+    app_heart_service();
+    assert(chip_sampling != 0);
+    ++tick;
+    app_heart_service();
+    assert(chip_sampling == 0 && stops == stops_before + 1 && app_heart_is_stop_idle() == 0);
+    assert(app_heart_sleep_wait_ms() == 2000);
+
+    app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_1MIN);
+    app_heart_set_enabled(0);
+    tick = phase_ms + 9999;
+    assert(app_heart_service() == 0 && starts == starts_before);
+    ++tick;
+    app_heart_service();
+    assert(chip_sampling != 0 && starts == starts_before + 1);
+    reads_before = reads;
+    for (elapsed = 10; elapsed < 5000; elapsed += 10)
+    {
+        tick += 10;
+        raw = 2000;
+        app_heart_service();
+        assert(chip_sampling != 0);
+    }
+    assert(reads - reads_before == 166 && app_heart_read_samples(&sample, 1) == 0);
+
+    app_heart_set_sport_mode(0);
+    assert(app_heart_is_stop_idle() == 0 && chip_sampling != 0);
+    ++tick;
+    app_heart_service();
+    assert(chip_sampling != 0);
+    tick = phase_ms + 15000;
+    app_heart_service();
+    assert(chip_sampling == 0 && app_heart_is_stop_idle() != 0 && app_heart_sleep_wait_ms() == 59990);
+
+    begin();
+    app_heart_set_sport_mode(1);
+    app_heart_service();
+    tick += 8000;
+    app_heart_service();
+    assert(chip_sampling == 0);
+    app_heart_set_sport_mode(0);
+    app_heart_service();
+    assert(chip_sampling != 0); /* 退出SPORT恢复进入前的手动请求。 */
     app_heart_set_enabled(0);
     app_heart_service();
-    puts("PASS: sleep heart first/next 10min deadlines, early flat-signal and valid stop, retained result, no raw queue, failed start, manual restore and tick wrap.");
+
+    start_result = EM7028_ERROR;
+    app_heart_set_sport_mode(1);
+    app_heart_service();
+    starts_before = starts;
+    start_result = EM7028_OK;
+    tick += 10000;
+    app_heart_service();
+    app_heart_get_snapshot(&heart);
+    assert(starts == starts_before && heart.state == APP_HEART_ERROR && heart.enabled == 0);
+    assert(app_heart_is_stop_idle() == 0);
+    app_heart_set_sport_mode(0);
+    app_heart_set_sport_mode(1);
+    app_heart_service();
+    assert(chip_sampling != 0 && starts == starts_before + 1);
+    app_heart_set_sport_mode(0);
+    tick += 8000;
+    app_heart_service();
+    assert(chip_sampling == 0);
+    puts("PASS: SPORT joins a live automatic window, keeps the 10s cadence, never exports raw data, and restores manual mode after exit.");
 }
 
-/* 两种周期切换重新计时，重复点击保持截止时间；窗口、手动测量和SPORT沿用原流程。 */
 static void auto_interval_tests(void)
 {
     app_heart_struct heart;
-    uint32_t elapsed;
-    stop_result = start_result = read_result = EM7028_OK;
-    app_heart_set_sleep_mode(0);
+    app_heart_sample_struct sample;
+    uint32_t phase_ms;
+    unsigned elapsed, starts_before, stops_before;
+    uint16_t retained_bpm;
+
     app_heart_set_enabled(0);
     app_heart_service();
     app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_10MIN);
     tick = UINT32_MAX - 30000;
-    app_heart_set_sleep_mode(1);
-    /* 模拟UI抢先更新周期起点，sensor使用取得锁后的tick避免无符号减法误判到期。 */
+    /* 模拟UI先抢到锁更新周期；sensor在取得锁后取时间。 */
     interval_change_on_take = 1;
     app_heart_service();
-    assert(running == 0 && app_heart_get_auto_interval() == APP_HEART_AUTO_INTERVAL_1MIN);
+    assert(chip_sampling == 0 && app_heart_get_auto_interval() == APP_HEART_AUTO_INTERVAL_1MIN);
+    phase_ms = tick;
     tick += 30000;
     app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_1MIN);
     app_heart_set_auto_interval((app_heart_auto_interval)-1);
@@ -681,63 +643,161 @@ static void auto_interval_tests(void)
     app_heart_set_auto_interval((app_heart_auto_interval)256);
     assert(app_heart_get_auto_interval() == APP_HEART_AUTO_INTERVAL_1MIN);
     tick += 29999;
-    app_heart_service();
-    assert(running == 0 && app_heart_sleep_pending() == 0);
+    assert(app_heart_sleep_wait_ms() == 1 && app_heart_service() == 0);
     ++tick;
     assert(app_heart_sleep_pending() != 0);
     app_heart_service();
-    assert(running != 0 && chip_sampling != 0);
-    /* 在途窗口切换周期仍在原10秒截止停测，下一周期从切换时刻起算。 */
-    app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_10MIN);
-    tick += 9999;
-    raw = 2000;
-    app_heart_service();
-    assert(running != 0);
-    ++tick;
-    app_heart_service();
-    assert(running == 0 && chip_sampling == 0);
-    tick += 589999;
-    assert(app_heart_sleep_pending() == 0);
-    ++tick;
-    app_heart_service();
-    assert(running != 0);
-    /* 有效波形提前停测，最近有效值跨周期切换保留。 */
-    for (elapsed = 20; elapsed <= 10000 && running != 0; elapsed += 20)
+    assert(chip_sampling != 0 && app_heart_is_stop_idle() == 0);
+    starts_before = starts;
+    stops_before = stops;
+    for (elapsed = 10; elapsed < 5000; elapsed += 10)
     {
-        tick += 20;
+        tick += 10;
         raw = (uint16_t)(2000.0f + 80.0f * sinf((float)elapsed * 90.0f * 6.2831853f / 60000.0f));
         app_heart_service();
+        assert(chip_sampling != 0 && stops == stops_before);
     }
     app_heart_get_snapshot(&heart);
-    assert(running == 0 && elapsed < 10000 && heart.last_bpm >= 86 && heart.last_bpm <= 94);
-    app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_1MIN);
-    tick += 59000;
-    app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_10MIN);
-    tick += 599999;
-    app_heart_service();
-    assert(running == 0 && app_heart_sleep_pending() == 0);
+    assert(heart.state == APP_HEART_VALID && heart.bpm >= 86 && heart.bpm <= 94);
+    retained_bpm = heart.bpm;
+    tick += 9;
+    assert(app_heart_service() == 0 && chip_sampling != 0);
     ++tick;
-    assert(app_heart_sleep_pending() != 0);
-    app_heart_set_sleep_mode(0);
-    app_heart_set_enabled(1);
-    app_heart_service();
-    app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_1MIN);
     app_heart_service();
     app_heart_get_snapshot(&heart);
-    assert(running != 0 && heart.enabled != 0);
+    assert(chip_sampling == 0 && stops == stops_before + 1 && app_heart_is_stop_idle() != 0);
+    assert(heart.state == APP_HEART_OFF && heart.enabled == 0 && heart.bpm == 0 && heart.last_bpm == retained_bpm);
+    assert(app_heart_read_samples(&sample, 1) == 0 && app_heart_sleep_wait_ms() == 55000);
+
+    /* 第二次因调度迟到20ms，实际开灯仍满5s，下次固定相位不随之漂移。 */
+    tick = phase_ms + 120020;
+    start_delay_ms = 6;
+    app_heart_service();
+    start_delay_ms = 0;
+    assert(starts == starts_before + 1 && chip_sampling != 0);
+    raw = 2000;
+    for (elapsed = 10; elapsed < 5000; elapsed += 10)
+    {
+        tick += 10;
+        if (elapsed < 400)
+        {
+            read_result = EM7028_ERROR;
+        }
+        else
+        {
+            read_result = EM7028_OK;
+        }
+        app_heart_service();
+        assert(chip_sampling != 0);
+    }
+    app_heart_get_snapshot(&heart);
+    assert(heart.state == APP_HEART_NO_SIGNAL && heart.last_bpm == retained_bpm);
+    tick += 10;
+    app_heart_service();
+    assert(chip_sampling == 0 && app_heart_sleep_wait_ms() == 54974);
+
+    tick = phase_ms + 180000;
+    app_heart_service();
+    assert(chip_sampling != 0);
+    tick += 1000;
+    app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_10MIN);
+    tick += 6999;
+    app_heart_service();
+    assert(chip_sampling != 0);
+    ++tick;
+    app_heart_service();
+    assert(chip_sampling == 0 && app_heart_sleep_wait_ms() == 593000);
+
+    tick += 593000;
+    start_result = EM7028_ERROR;
+    app_heart_service();
+    start_result = EM7028_OK;
+    app_heart_get_snapshot(&heart);
+    assert(chip_sampling == 0 && app_heart_sleep_wait_ms() == 600000);
+    assert(heart.state == APP_HEART_ERROR && heart.last_bpm == retained_bpm);
+
+    tick += 600000;
+    app_heart_service();
+    assert(chip_sampling != 0);
     app_heart_set_enabled(0);
     app_heart_service();
-    app_heart_set_sport_mode(1);
+    assert(chip_sampling == 0 && app_heart_sleep_wait_ms() == 600000);
+
+    begin();
+    tick += 600000;
     app_heart_service();
-    app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_10MIN);
-    tick += 10000;
+    assert(chip_sampling != 0 && app_heart_is_stop_idle() == 0);
+    app_heart_set_enabled(0);
     app_heart_service();
-    app_heart_get_snapshot(&heart);
-    assert(running != 0 && heart.enabled != 0);
-    app_heart_set_sport_mode(0);
-    app_heart_service();
-    assert(running == 0);
-    puts("PASS: 1/10min deadlines, same/invalid selections, UI preemption, tick wrap, in-window changes, early valid stop, manual and SPORT.");
+    assert(chip_sampling == 0 && app_heart_is_stop_idle() != 0 && app_heart_sleep_wait_ms() == 600000);
+    puts("PASS: daily 1/10min fixed phase across tick wrap, 5s windows for valid/flat PPG, last BPM, manual STOP and failed start.");
+}
+
+/* 低心率覆盖不同启动相位，35 BPM 检查未出值时的窗口上限。 */
+static void auto_low_rate_tests(void)
+{
+    static const unsigned rates[] = {35, 40, 45, 50, 60};
+    app_heart_struct heart;
+    unsigned sport, i, phase, elapsed, period_ms, longest_ms;
+    const char *mode;
+    uint8_t valid_seen;
+
+    app_heart_init();
+    for (sport = 0; sport < 2; ++sport)
+    {
+        period_ms = 600000;
+        mode = "Daily";
+        if (sport != 0)
+        {
+            period_ms = 10000;
+            mode = "SPORT";
+            app_heart_set_sport_mode(1);
+        }
+        for (i = 0; i < sizeof(rates) / sizeof(rates[0]); ++i)
+        {
+            longest_ms = 0;
+            for (phase = 0; phase < 12; ++phase)
+            {
+                valid_seen = 0;
+                tick += app_heart_sleep_wait_ms();
+                app_heart_service();
+                assert(chip_sampling != 0);
+                for (elapsed = 10; elapsed <= 8000; elapsed += 10)
+                {
+                    tick += 10;
+                    raw = (uint16_t)(2000.0f + 80.0f * sinf(6.2831853f *
+                                     ((float)elapsed * (float)rates[i] / 60000.0f + (float)phase / 12.0f)));
+                    app_heart_service();
+                    app_heart_get_snapshot(&heart);
+                    valid_seen |= heart.state == APP_HEART_VALID;
+                    if (chip_sampling == 0)
+                    {
+                        break;
+                    }
+                }
+                assert(elapsed >= 5000 && elapsed <= 8000 && chip_sampling == 0);
+                assert(app_heart_sleep_wait_ms() == period_ms - elapsed);
+                assert(heart.state == APP_HEART_OFF && heart.bpm == 0);
+                if (elapsed > longest_ms)
+                {
+                    longest_ms = elapsed;
+                }
+                if (rates[i] == 35)
+                {
+                    assert(valid_seen == 0);
+                }
+                else
+                {
+                    assert(valid_seen != 0 && heart.last_bpm >= rates[i] - 1 && heart.last_bpm <= rates[i] + 1);
+                }
+            }
+            if (rates[i] == 35)
+            {
+                assert(longest_ms == 8000);
+            }
+            printf("PASS: %s %u BPM, 12/12 phase checks, longest %u ms.\n", mode, rates[i], longest_ms);
+        }
+    }
 }
 
 static void store_drain(void)
@@ -930,6 +990,11 @@ int main(int argc, char **argv)
         store_tests();
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "auto_low_rate") == 0)
+    {
+        auto_low_rate_tests();
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "telemetry_off") == 0)
     {
         app_heart_init();
@@ -957,19 +1022,18 @@ int main(int argc, char **argv)
     assert(heart.state == APP_HEART_MEASURING && running == 0);
     app_heart_set_enabled(0);
 
-    /* 默认周期在首次熄屏满10分钟起测，10秒超时后停止。 */
-    app_heart_set_sleep_mode(1);
+    /* 默认周期在开机满10分钟起测，缺少足够采样时满8秒结束。 */
     tick += 599999;
     app_heart_service();
     assert(running == 0 && app_heart_sleep_pending() == 0);
     tick += 1;
     app_heart_service();
     assert(running != 0 && chip_sampling != 0);
-    tick += 10000;
+    tick += 8000;
     app_heart_service();
-    assert(running == 0 && chip_sampling == 0 && app_heart_sleep_pending() == 0);
-    app_heart_set_sleep_mode(0);
-    puts("PASS: default auto heart starts after 10min screen-off and stops after 10s.");
+    assert(running == 0 && chip_sampling == 0 && app_heart_sleep_wait_ms() == 592000);
+    assert(app_heart_is_stop_idle() != 0);
+    puts("PASS: default automatic heart starts 10min after boot and stops by 8s.");
 
     /* 启动 I2C 跨过 6ms 时，轮询和样本时间仍以器件完成启动为起点。 */
     start_delay_ms = 6;
@@ -1183,11 +1247,16 @@ int main(int argc, char **argv)
     assert(heart.state == APP_HEART_VALID && heart.bpm >= 57 && heart.bpm <= 63);
     read_result = EM7028_ERROR;
     stop_result = EM7028_ERROR;
-    for (i = 0; i < 10; ++i)
+    for (i = 0; i < 16; ++i)
     {
         tick += 30;
         app_heart_service();
+        assert(running != 0 && app_heart_is_stop_idle() == 0);
     }
+    app_heart_get_snapshot(&heart);
+    assert(heart.state == APP_HEART_NO_SIGNAL && heart.enabled != 0);
+    tick += 30;
+    app_heart_service();
     app_heart_get_snapshot(&heart);
     assert(heart.state == APP_HEART_ERROR && heart.enabled == 0 && heart.bpm == 0 && running == 0);
     assert(heart.fault.kind == EM7028_FAULT_READ && heart.fault.reg == 0x29);
@@ -1198,7 +1267,7 @@ int main(int argc, char **argv)
     tick += 1000;
     begin();
     read_result = EM7028_NOT_READY;
-    for (i = 0; i < 10; ++i)
+    for (i = 0; i < 17; ++i)
     {
         tick += 30;
         app_heart_service();
@@ -1288,21 +1357,21 @@ int main(int argc, char **argv)
         }
         assert(compass_slots == 98 && stops == before + 3);
     }
-    assert(chip_sampling != 0 && app_heart_sleep_pending() == 0);
+    assert(chip_sampling != 0 && app_heart_sleep_pending() == 0 && app_heart_is_stop_idle() == 0);
     stop_result = EM7028_OK;
     tick += 499;
     assert(app_heart_sleep_pending() == 0 && app_heart_service() == 0);
     ++tick;
     assert(app_heart_sleep_pending() != 0);
     assert(app_heart_service() == 1 && app_heart_sleep_pending() == 0);
-    assert(chip_sampling == 0);
+    assert(chip_sampling == 0 && app_heart_is_stop_idle() != 0);
     assert(app_heart_service() == 0);
+    app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_1MIN);
     app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_10MIN);
-    app_heart_set_sleep_mode(1);
     tick += 600000;
     app_heart_service();
     stop_result = EM7028_ERROR;
-    tick += 10000;
+    tick += 8000;
     app_heart_service();
     assert(app_heart_sleep_pending() == 0 && app_heart_service() == 0);
     tick += 1000;
@@ -1310,12 +1379,10 @@ int main(int argc, char **argv)
     stop_result = EM7028_OK;
     app_heart_service();
     assert(app_heart_sleep_pending() == 0);
-    app_heart_set_sleep_mode(0);
-    app_heart_set_sleep_mode(1);
-    tick += 600000;
+    tick += app_heart_sleep_wait_ms();
     app_heart_service();
     stop_result = EM7028_ERROR;
-    for (i = 0; i < 10000 && app_heart_sleep_pending() != 0; i += 30)
+    for (i = 0; i < 5000 && app_heart_sleep_pending() != 0; i += 30)
     {
         app_heart_struct latest;
         tick += 30;
@@ -1328,10 +1395,9 @@ int main(int argc, char **argv)
             break;
         }
     }
-    assert(i < 10000 && chip_sampling != 0 && app_heart_sleep_pending() == 0);
+    assert(i < 5000 && chip_sampling != 0 && app_heart_sleep_pending() == 0);
     {
         unsigned before = starts;
-        app_heart_set_sleep_mode(0);
         app_heart_set_enabled(1);
         assert(app_heart_service() == 0 && starts == before);
         stop_result = EM7028_OK;
@@ -1344,26 +1410,7 @@ int main(int argc, char **argv)
         app_heart_service();
     }
     puts("PASS: manual/automatic/fault stops retain a pending close through NACKs and stop retrying after success.");
-    sleep_tests();
-    sport_tests();
     auto_interval_tests();
-    /* 后台窗口启动后转入运动模式：旧窗口的10秒截止不得关闭连续采样。 */
-    app_heart_set_sport_mode(0);
-    app_heart_set_sleep_mode(0);
-    app_heart_set_enabled(0);
-    app_heart_service();
-    app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_10MIN);
-    app_heart_set_sleep_mode(1);
-    tick += 600000;
-    app_heart_service();
-    assert(chip_sampling != 0);
-    app_heart_set_sport_mode(1);
-    tick += 10000;
-    {
-        unsigned stops_before = stops;
-        app_heart_service();
-        assert(stops == stops_before && chip_sampling != 0);
-    }
-    puts("PASS: entering sport mode during an automatic window preserves continuous sampling past its old deadline.");
+    sport_tests();
     return 0;
 }

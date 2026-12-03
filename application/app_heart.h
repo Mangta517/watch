@@ -33,7 +33,7 @@ typedef struct
     uint32_t sample_ms;   /* HAL tick，毫秒 */
     app_heart_state state;
     em7028_fault fault; /* 故障时由 sensor 任务复制；UI 不查询驱动私有状态 */
-    uint8_t enabled;    /* 亮屏为手动请求；熄屏为自动测量窗口，运动模式为连续测量。不直接操作I2C。 */
+    uint8_t enabled;    /* 当前有手动请求或自动测量窗口。 */
 } app_heart_struct;
 
 typedef struct
@@ -54,17 +54,18 @@ void app_heart_init_hw(void);
 void app_heart_init(void);
 /* sensor每轮调用；内部限速30ms，返回1表示本轮访问了PPG总线，供磁轮询错开。 */
 uint8_t app_heart_service(void);
-/* 仅sensor任务：熄屏按所选周期自动测量，有效BPM即停，最多10秒；保留亮屏手动请求。 */
-void app_heart_set_sleep_mode(uint8_t sleeping);
 /* UI只更新RAM请求；周期变化后重新计时，sensor异步保存到0xF0/0xF8。 */
 void app_heart_set_auto_interval(app_heart_auto_interval interval);
 app_heart_auto_interval app_heart_get_auto_interval(void);
 /* 仅sensor任务；allow_start允许新事务，返回1表示EEPROM仍被占用，0表示空闲。 */
 uint8_t app_heart_store_service(uint8_t allow_start);
-/* sensor任务：运动模式强制连续测量，停止运动后恢复原手动请求，不发送原始蓝牙波形。 */
+/* sensor任务：SPORT每10秒启动一次测量，退出后恢复日常周期及手动请求。 */
 void app_heart_set_sport_mode(uint8_t enabled);
 uint8_t app_heart_sleep_pending(void);
+/* sensor任务：返回距下一次测量或待机重试的剩余毫秒。 */
 uint32_t app_heart_sleep_wait_ms(void);
+/* Tickless关中断时查询，只读单字节状态。 */
+uint8_t app_heart_is_stop_idle(void);
 /* 仅sensor任务在取得新MPU帧后调用；加速度单位为当前MPU配置的LSB。
  * 不读I2C、不跨任务访问；超过50ms未更新时退回原PPG处理。 */
 void app_heart_motion_update(int16_t accel_x, int16_t accel_y, int16_t accel_z, uint32_t sample_ms);

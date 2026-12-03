@@ -138,12 +138,14 @@ static struct
 } sensor_timing;
 static uint8_t bluetooth_resume_test, bluetooth_resume_phase;
 static uint8_t sport_test, sport_active, sport_baro_sleeping;
+static uint32_t sport_cycle_ms;
+static unsigned sport_aht_after, sport_compass_standby;
 static unsigned sport_samples, sport_save_calls, sport_save_steps;
 static uint32_t sport_first_ms = UINT32_MAX;
-static uint8_t sleep_test, sleep_imu, sleep_baro, sleep_heart_mode;
+static uint8_t sleep_test, sleep_imu, sleep_baro, heart_screen_test;
 static uint32_t sleep_cycle_ms, sleep_window_ms, sleep_environment_ms, sleep_first_ms;
 static uint32_t sleep_imu_sample_ms, sleep_heart_advance_ms;
-static uint32_t sleep_heart_duration_ms = 10000U;
+static uint32_t sleep_heart_duration_ms = 5000;
 static unsigned int sleep_heart_starts, sleep_history;
 static unsigned sleep_idle_waits;
 static uint8_t sleep_first_seen;
@@ -852,6 +854,35 @@ void vTaskDelay(TickType_t ticks)
 }
 void vTaskDelayUntil(TickType_t *last, TickType_t ticks)
 {
+    if (heart_screen_test != 0)
+    {
+        assert(ticks > 0 && ticks <= 25);
+        if (sensor_elapsed_ms >= 123 && sensor_elapsed_ms < 5123)
+        {
+            assert(sleep_heart_starts == 1 && heart_enabled != 0);
+            assert(reference_enabled != 0 && mock_imu_period == 10 && ticks == 10);
+        }
+        if (sensor_elapsed_ms >= 550 && sensor_elapsed_ms < 1450)
+        {
+            app_task_set_power_state(1, 0, 1, 0);
+        }
+        else
+        {
+            app_task_set_power_state(0, 0, 0, 0);
+        }
+        if (sensor_elapsed_ms >= 5148)
+        {
+            assert(sleep_heart_starts == 1 && heart_enabled == 0 && reference_enabled == 0 && mock_imu_period == 25);
+            assert(tick - sleep_window_ms >= 5025 && tick - sleep_window_ms <= 5050);
+            assert(app_heart_sleep_wait_ms() == 60000 - (tick - sleep_window_ms));
+            longjmp(sensor_stop, 1);
+        }
+        low_rate_mask = 0;
+        *last += ticks;
+        tick = *last;
+        sensor_elapsed_ms += ticks;
+        return;
+    }
     if (battery_deadline_test != 0)
     {
         assert(!s_sensor_mot_sleeping && battery_sleep_mode != 0 && ticks > 0 && ticks <= 25);
@@ -1133,7 +1164,7 @@ void vTaskDelayUntil(TickType_t *last, TickType_t ticks)
     }
     if (sport_test != 0)
     {
-        uint32_t finish_ms = 2000U;
+        uint32_t finish_ms = 16000;
         if (heart_store_test != 0 && uptime_io_active != 0 && storage_address < 0xC0)
         {
             heart_store_pending = 1;
@@ -1153,7 +1184,9 @@ void vTaskDelayUntil(TickType_t *last, TickType_t ticks)
         assert(++sensor_rounds == app_sensor_watchdog_progress);
         if (sport_active != 0)
         {
-            assert(ticks == 10U && sport_baro_sleeping != 0 && baro_calls == 0U);
+            assert(ticks == 10 && mock_imu_period == 10 && reference_enabled != 0);
+            assert(sport_baro_sleeping != 0 && baro_calls == 0 && sport_compass_standby == 1);
+            assert(heart_enabled == ((uint32_t)(tick - sport_cycle_ms) % 10000 < 5000));
             if (sport_first_ms == UINT32_MAX)
             {
                 sport_first_ms = sensor_elapsed_ms;
@@ -1179,7 +1212,7 @@ void vTaskDelayUntil(TickType_t *last, TickType_t ticks)
             {
                 assert(baro_calls == 0);
             }
-            assert(sport_samples >= 180U && sport_save_calls != 0U);
+            assert(sport_samples >= 1590 && sport_save_calls != 0 && sport_aht_after != 0);
             if (sport_test == 3U)
             {
                 assert(uptime_writes == 2U && app_uptime_get_saved(&seconds) && seconds == 1200U);
@@ -1209,7 +1242,7 @@ void vTaskDelayUntil(TickType_t *last, TickType_t ticks)
     }
     if (sleep_test != 0)
     {
-        assert(ticks == 10U || ticks == 25);
+        assert(ticks > 0 && ticks <= 25);
         if (ticks == 25)
         {
             ++sleep_idle_waits;
@@ -1604,6 +1637,11 @@ app_compass_service_state app_imu_compass_service(uint8_t active, uint8_t read_s
     {
         assert(!active);
     }
+    if (sport_active != 0 && sport_test != 0)
+    {
+        assert(active == 0 && sport_compass_standby == 0);
+        ++sport_compass_standby;
+    }
     if (mot_test == MOT_TEST_COMPASS_OFFLINE)
     {
         ++mot_compass_calls;
@@ -1618,7 +1656,7 @@ app_compass_service_state app_imu_compass_service(uint8_t active, uint8_t read_s
 
 void app_imu_cancel_mag_calibration(void)
 {
-    assert(app_task_is_screen_off());
+    assert(app_task_is_screen_off() || (s_power_state & APP_POWER_SPORT) != 0);
 }
 
 uint8_t app_imu_mag_cal_active(void)
@@ -1706,6 +1744,7 @@ void app_heart_init(void)
 {
     assert(hardware_count == 5);
     heart_store_pending = heart_store_test;
+    sleep_cycle_ms = tick - sleep_heart_advance_ms;
 }
 uint8_t app_heart_store_service(uint8_t allow_start)
 {
@@ -1743,35 +1782,29 @@ uint8_t app_heart_store_service(uint8_t allow_start)
     heart_store_phase = 0;
     return 0;
 }
-void app_heart_set_sleep_mode(uint8_t sleeping)
-{
-    assert(sleeping <= 1U);
-    if (sleep_test != 0)
-    {
-        sleep_heart_mode = sleeping;
-        heart_enabled = 0;
-        sleep_cycle_ms = tick - sleep_heart_advance_ms;
-    }
-}
 void app_heart_set_sport_mode(uint8_t enabled)
 {
     sport_active = enabled;
+    if (enabled != 0)
+    {
+        sport_cycle_ms = tick;
+    }
     heart_enabled = enabled;
 }
 uint8_t app_heart_sleep_pending(void)
 {
-    if (sleep_test != 0 && sleep_heart_mode != 0)
-    {
-        return heart_enabled != 0 || (uint32_t)(tick - sleep_cycle_ms) >= sleep_heart_interval_ms;
-    }
-    return 0;
+    return app_heart_sleep_wait_ms() == 0;
 }
 uint32_t app_heart_sleep_wait_ms(void)
 {
     uint32_t elapsed_ms = tick - sleep_cycle_ms;
-    if (app_heart_sleep_pending() != 0)
+    if (heart_enabled != 0 || ((sleep_test != 0 || heart_screen_test != 0) && elapsed_ms >= sleep_heart_interval_ms))
     {
         return 0;
+    }
+    if (sleep_test == 0 && heart_screen_test == 0)
+    {
+        return UINT32_MAX;
     }
     return sleep_heart_interval_ms - elapsed_ms;
 }
@@ -1820,7 +1853,7 @@ uint8_t spl006_set_sleep(uint8_t sleeping)
     if (sleep_test != 0)
     {
         sleep_baro = sleeping;
-        if (sleeping == 0 && sleep_heart_mode != 0)
+        if (sleeping == 0 && app_task_is_screen_off() != 0)
         {
             sleep_environment_ms = sensor_elapsed_ms;
         }
@@ -1844,7 +1877,7 @@ void app_baro_record_history(void)
     {
         ++environment_history;
     }
-    if (sleep_test != 0 && sleep_heart_mode != 0)
+    if (sleep_test != 0 && app_task_is_screen_off() != 0)
     {
         assert(sleep_baro == 0);
         ++sleep_history;
@@ -2131,7 +2164,7 @@ uint8_t App_IMU_Service(uint8_t read_mag)
             assert(sleep_recovery_steps == 16U && (uint32_t)(tick - sleep_recovery_last_ms) >= 25U);
             sleep_recovery_sample = 1;
         }
-        if (sleep_heart_mode != 0 && mock_imu_period == 25)
+        if (app_task_is_screen_off() != 0 && mock_imu_period == 25)
         {
             if (sleep_pose_seen != 0 && sleep_recovery_test == 0 && battery_deadline_test == 0)
             {
@@ -2276,7 +2309,7 @@ void App_Baro_Service(void)
     if (sleep_test != 0)
     {
         assert(sleep_baro == 0);
-        if (sleep_heart_mode != 0)
+        if (app_task_is_screen_off() != 0)
         {
             assert(sensor_elapsed_ms - sleep_environment_ms >= 1600U);
             assert(sensor_elapsed_ms - sleep_environment_ms < 1700);
@@ -2323,16 +2356,22 @@ uint8_t app_heart_service(void)
         bus_used = 1;
         ++sensor_timing.ppg_reads;
     }
-    if (sleep_test != 0)
+    if (sport_active != 0)
     {
-        if (heart_enabled != 0 && (uint32_t)(tick - sleep_window_ms) > 100U)
+        heart_enabled = (uint32_t)(tick - sport_cycle_ms) % 10000 < 5000;
+        return bus_used;
+    }
+    if (sleep_test != 0 || heart_screen_test != 0)
+    {
+        if (sleep_test != 0 && heart_enabled != 0 && (uint32_t)(tick - sleep_window_ms) > 100U)
         {
             /* 100ms预热边界先读PPG，紧接着产生首个MPU参考；后续各拍保持新鲜。 */
             assert(sleep_imu == 0 && (uint32_t)(tick - sleep_imu_sample_ms) <= 50U);
         }
-        if (sleep_heart_mode != 0 && heart_enabled == 0 && (uint32_t)(tick - sleep_cycle_ms) >= sleep_heart_interval_ms)
+        if (heart_enabled == 0 && (uint32_t)(tick - sleep_cycle_ms) >= sleep_heart_interval_ms)
         {
-            sleep_cycle_ms = sleep_window_ms = tick;
+            sleep_cycle_ms += (uint32_t)(tick - sleep_cycle_ms) / sleep_heart_interval_ms * sleep_heart_interval_ms;
+            sleep_window_ms = tick;
             heart_enabled = 1;
             ++sleep_heart_starts;
         }
@@ -2376,9 +2415,11 @@ void app_aht21_service(void)
     }
     if (sport_test != 0)
     {
+        assert(sport_active == 0);
+        ++sport_aht_after;
         return;
     }
-    if (sleep_test != 0)
+    if (sleep_test != 0 || heart_screen_test != 0)
     {
         return;
     }
@@ -2738,7 +2779,21 @@ int main(int argc, char **argv)
             app_sensor_task(NULL);
         }
         assert(battery_log_calls > 100U);
-        puts("PASS: sport 100Hz continues through screen-off, barometer/calibration storage stay idle, 10min uptime saves serialize and normal sampling resumes.");
+        puts("PASS: SPORT maintains 100Hz through 5s HR gaps and screen transitions, suspends AHT/barometer/compass sampling, then resumes normal service.");
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "heart_screen") == 0)
+    {
+        heart_screen_test = 1;
+        restored_mode = displayed = 1;
+        frame = 1;
+        sleep_heart_interval_ms = 60000;
+        sleep_heart_advance_ms = 60000 - 123;
+        if (setjmp(sensor_stop) == 0)
+        {
+            app_sensor_task(NULL);
+        }
+        puts("PASS: daily HR starts on-screen at its deadline, survives screen-off and wake, then restores 40Hz.");
         return 0;
     }
     if (argc > 1 && strncmp(argv[1], "sleep_", 6) == 0)
@@ -2784,10 +2839,6 @@ int main(int argc, char **argv)
         {
             restored_mode = 0;
             complete_cal = 1;
-        }
-        if (strcmp(argv[1], "sleep_heart_early") == 0)
-        {
-            sleep_heart_duration_ms = 600U;
         }
         if (strcmp(argv[1], "sleep_heart_offset") == 0)
         {

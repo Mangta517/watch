@@ -599,15 +599,15 @@ static void app_sensor_task(void *pvParameters)
         power_state = s_power_state;
         /* 从状态字取出运动模式请求位。 */
         sport_requested = (power_state & APP_POWER_SPORT) != 0;
-        /* SPORT独立请求100Hz纯加速度和连续心率。 */
+        /* SPORT全程请求100Hz加速度，心率按运动周期工作。 */
         sport_ready = sport_requested != 0;
         /* 比较本次可用状态与上一轮，得到是否发生切换。 */
         sport_changed = sport_ready != sporting;
         if (sport_changed != 0)
         {
-            /* 记下新的运动模式值，并通知心率模块切换连续测量/恢复原请求。 */
             sporting = sport_ready;
             app_heart_set_sport_mode(sporting);
+            environment_active = 0;
         }
         /* 旧诊断校准命令明确结束，纯加速度运行不再启动六轴平放校准。 */
         if (app_diag_take_imu_calibration() != 0)
@@ -615,9 +615,9 @@ static void app_sensor_task(void *pvParameters)
             app_diag_boot_set(APP_BOOT_CAL_STATE, MPU6050_CAL_IDLE);
             app_diag_boot_set(APP_BOOT_CAL_RESULT, 1);
         }
-        /* 心率的熄屏周期跟随UI与SPORT，磁校准/保存和MOT切档不会重置它。 */
+        /* 仅调度环境窗口与MOT，心率周期独立于屏幕状态。 */
         sleep_requested = sporting == 0 && (power_state & APP_POWER_SCREEN_OFF) != 0;
-        if ((power_state & APP_POWER_SCREEN_OFF) != 0)
+        if ((power_state & APP_POWER_SCREEN_OFF) != 0 || sporting != 0)
         {
             app_imu_cancel_mag_calibration();
         }
@@ -629,19 +629,16 @@ static void app_sensor_task(void *pvParameters)
             sleeping = sleep_requested;
             /* 切换时清掉温湿度窗口，下一轮按新状态重新起窗口。 */
             environment_active = 0;
-            /* 把熄屏/亮屏状态交给心率模块，决定是否允许后台自动测量。 */
-            app_heart_set_sleep_mode(sleeping);
         }
         /* 把熄屏与否交给电池模块：启动均值阶段仍按1s，完成后熄屏改为10s。 */
         app_battery_set_sleep_mode((power_state & APP_POWER_SCREEN_OFF) != 0);
-        /* 温湿度默认按亮屏周期1s；熄屏时改用休眠周期。 */
+        /* SPORT切入时清掉AHT在途转换；暂停期间只更新这些软件状态。 */
         requested_aht_period_ms = APP_AHT21_PERIOD_MS;
-        if ((power_state & APP_POWER_SCREEN_OFF) != 0)
+        if ((power_state & APP_POWER_SCREEN_OFF) != 0 || sporting != 0)
         {
             requested_aht_period_ms = APP_AHT21_SLEEP_PERIOD_MS;
         }
-        /* 请求周期与当前周期不同才下发，避免重复配置器件。 */
-        if (requested_aht_period_ms != aht_period_ms)
+        if (requested_aht_period_ms != aht_period_ms || sport_changed != 0)
         {
             app_aht21_set_period(requested_aht_period_ms);
             aht_period_ms = requested_aht_period_ms;
@@ -671,14 +668,15 @@ static void app_sensor_task(void *pvParameters)
             app_baro_set_sleep(0);
         }
         /* 睡眠中且温湿度窗口未激活，距上次窗口起点已满休眠周期：开一个新窗口。 */
-        if (sleeping != 0 && environment_active == 0 && (uint32_t)(now_ms - environment_ms) >= APP_AHT21_SLEEP_PERIOD_MS)
+        if (sporting == 0 && sleeping != 0 && environment_active == 0 &&
+            (uint32_t)(now_ms - environment_ms) >= APP_AHT21_SLEEP_PERIOD_MS)
         {
             /* 起点按休眠周期整数倍推进，保持固定相位。 */
             environment_ms += (uint32_t)(now_ms - environment_ms) / APP_AHT21_SLEEP_PERIOD_MS * APP_AHT21_SLEEP_PERIOD_MS;
             window_ms = now_ms;
             environment_active = 1;
         }
-        /* 取一份心率快照，并查询是否有待处理的熄屏自动测量。 */
+        /* 已到期的测量也先切出MOT，准备100Hz运动参考。 */
         app_heart_get_snapshot(&heart);
         heart_pending = app_heart_sleep_pending();
         reference_requested = sporting != 0 || heart.enabled != 0 || heart_pending != 0;
@@ -717,7 +715,7 @@ static void app_sensor_task(void *pvParameters)
         app_imu_set_accel_reference(imu_reference);
         /* MPU连续采样只服务SPORT、心率开启或待处理测量。 */
         imu_continuous = reference_requested;
-        compass_requested = (power_state & APP_POWER_SCREEN_OFF) == 0 &&
+        compass_requested = sporting == 0 && (power_state & APP_POWER_SCREEN_OFF) == 0 &&
                             ((power_state & APP_POWER_MOTION) != 0 || app_imu_mag_cal_active() != 0);
         if (compass_requested != compass_active)
         {
@@ -846,13 +844,15 @@ static void app_sensor_task(void *pvParameters)
         {
             period_ms = APP_SENSOR_BACKGROUND_IMU_PERIOD_MS;
         }
-        /* 心率开启时统一用10ms，满足心率服务30ms读取下限的整除关系。 */
-        if (heart.enabled != 0)
+        /* MPU切档未成功时也按10ms服务心率和SPORT恢复。 */
+        if (sporting != 0 || heart.enabled != 0)
         {
             /* 心率服务保持整除30ms读取下限，恢复和指南针各自分步推进。 */
             period_ms = APP_SENSOR_HEART_PERIOD_MS;
         }
-        if (compass_active != 0 || compass_work != APP_COMPASS_SERVICE_IDLE)
+        /* SPORT允许收尾写休眠，已休眠或离线时暂停轮询和重连。 */
+        if (compass_active != 0 || compass_work == APP_COMPASS_SERVICE_BUSY ||
+            (sporting == 0 && compass_work != APP_COMPASS_SERVICE_IDLE))
         {
             compass_work = app_imu_compass_service(compass_active, heart_bus_used == 0);
         }
@@ -919,7 +919,7 @@ static void app_sensor_task(void *pvParameters)
             {
                 app_battery_service();
             }
-            else if (sleeping == 0)
+            else if (sleeping == 0 && sporting == 0)
             {
                 app_aht21_service();
             }
@@ -1032,17 +1032,21 @@ static void app_sensor_task(void *pvParameters)
         now_tick = xTaskGetTickCount();
         TickType_t elapsed_ticks = now_tick - xLastWakeTime;
         TickType_t period_ticks = pdMS_TO_TICKS(period_ms);
-        if (sleeping != 0 && elapsed_ticks < period_ticks)
+        if (elapsed_ticks < period_ticks)
         {
-            /* 电池剩余时间从当前拍末起算，补回已消耗的本拍时间。 */
-            uint32_t battery_wait_ms = app_battery_low_wait_ms(HAL_GetTick());
-            if (battery_wait_ms < period_ms)
+            uint32_t wait_ms = UINT32_MAX;
+            if (sleeping != 0)
             {
-                TickType_t battery_ticks = pdMS_TO_TICKS(battery_wait_ms);
-                if (battery_ticks < period_ticks - elapsed_ticks)
-                {
-                    period_ticks = elapsed_ticks + battery_ticks;
-                }
+                wait_ms = app_battery_low_wait_ms(HAL_GetTick());
+            }
+            if (sporting == 0 && heart.enabled == 0)
+            {
+                wait_ms = app_sensor_limit_wait_ms(wait_ms, 0, app_heart_sleep_wait_ms());
+            }
+            /* 剩余时间从当前拍末起算，补回已消耗的本拍时间。 */
+            if (wait_ms < period_ms && pdMS_TO_TICKS(wait_ms) < period_ticks - elapsed_ticks)
+            {
+                period_ticks = elapsed_ticks + pdMS_TO_TICKS(wait_ms);
             }
         }
         /* 已超期时只让出1拍，不补跑旧轮询。 */

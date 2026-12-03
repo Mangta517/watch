@@ -14,6 +14,7 @@ if not gcc:
 with tempfile.TemporaryDirectory(prefix="watch-tickless-") as out:
     queries = "\n".join(extract_functions(root / "interface" / (module + ".c"), [module + "_is_stop_idle"])
                         for module in ["lcd", "kt6368a", "battery_adc"])
+    queries += "\n" + extract_functions(root / "application/app_heart.c", ["app_heart_is_stop_idle"])
     (Path(out) / "stop_queries.inc").write_text(queries, encoding="utf-8")
     exe = str(Path(out) / "tickless.exe")
     for stop_enabled in (0, 1):

@@ -2432,6 +2432,15 @@ int main(int argc, char **argv)
         assert(strcmp(lv_label_get_text(s_view.heart.summary), "MEASURING") == 0);
         assert(strcmp(lv_label_get_text(s_view.heart.status), "STANDBY") == 0);
         screenshot("heart_measuring");
+        /* 模拟自动窗口在页面刷新间隔内结束或开始，点击应执行当前显示的动作。 */
+        host_heart.enabled = 0;
+        host_heart.state = APP_HEART_OFF;
+        lv_event_send(s_view.heart.button, LV_EVENT_CLICKED, NULL);
+        assert(host_heart.enabled == 0 && strcmp(lv_label_get_text(s_view.heart.button), "START") == 0);
+        host_heart.enabled = 1;
+        host_heart.state = APP_HEART_MEASURING;
+        lv_event_send(s_view.heart.button, LV_EVENT_CLICKED, NULL);
+        assert(host_heart.enabled != 0 && strcmp(lv_label_get_text(s_view.heart.button), "STOP") == 0);
         host_heart.state = APP_HEART_VALID;
         host_heart.bpm = 72;
         host_heart.raw = 12345;
@@ -2734,6 +2743,18 @@ int main(int argc, char **argv)
         open_feature(PAGE_ENVIRONMENT);
         advance(120);
         assert(strcmp(lv_label_get_text(s_view.baro.status), "PAUSED") == 0);
+        key_back();
+        host_aht21.valid = 1;
+        host_aht21.sample.humidity_rh = 50.0f;
+        host_aht21.sample.temperature_c = 25.0f;
+        host_aht21.sample_count = 42;
+        open_feature(PAGE_AHT21);
+        advance(120);
+        assert(strcmp(lv_label_get_text(s_view.climate.status), "PAUSED / SPORT") == 0);
+        assert(strcmp(lv_label_get_text(s_view.climate.samples), "SAMPLES 42") == 0);
+        assert(strcmp(lv_label_get_text(s_view.climate.humidity), "50.0") == 0);
+        assert(strcmp(lv_label_get_text(s_view.climate.temperature), "25.0") == 0);
+        host_aht21 = (app_aht21_struct){0};
         key_back();
         open_feature(PAGE_SPORT);
         assert(strcmp(lv_label_get_text(s_view.sport.label), "STOP SPORT") == 0);

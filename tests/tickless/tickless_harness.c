@@ -46,6 +46,7 @@ static jmp_buf watchdog_target;
 
 static uint8_t s_lcd_bus_suspended;
 static volatile uint8_t s_lcd_flush_active;
+static volatile uint8_t s_stop_idle;
 
 /* 每次构建从驱动源码提取定义；只模拟寄存器，不维护查询函数副本。 */
 #include "stop_queries.inc"
@@ -399,6 +400,7 @@ static void reset(uint32_t phase_cycles)
     host_rtc = (Host_Rtc_Type){0};
     s_lcd_bus_suspended = 1;
     s_lcd_flush_active = 0;
+    s_stop_idle = 1;
     stops = wakeup_counts = restore_counts = 0;
     stop_exti_imr = 0;
     stop_exti_seen = 0;
@@ -630,6 +632,17 @@ int main(void)
         puts("PASS: screen-off with all peripherals idle still uses Sleep and retains the 84MHz PLL configuration.");
         return 0;
     }
+
+    reset(0);
+    screen_off = 1;
+    s_stop_idle = 0;
+    sleep_rtc_counts = 328;
+    app_tickless_sleep(20);
+    assert(stops == 0 && sleeps == 1 && wakeup_counts == 0);
+    s_stop_idle = 1;
+    app_tickless_sleep(20);
+    assert(stops == 1 && sleeps == 1 && wakeup_counts != 0);
+    puts("PASS: heart guard vetoes STOP and permits it again after measurement/standby.");
 
     reset(0);
     screen_off = 1;

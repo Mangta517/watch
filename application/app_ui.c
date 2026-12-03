@@ -195,6 +195,7 @@ typedef struct
         lv_obj_t *auto_buttons[2];
         lv_obj_t *auto_labels[2];
         ui_trend_struct trend;
+        uint8_t start_action;
     } heart;
     struct
     {
@@ -1445,13 +1446,13 @@ static void sport_page(void)
 {
     lv_obj_t *card = ui_card(s_body, 0, 0, 212, 124, UI_CARD_SOFT, 0, 16);
     lv_obj_t *notice, *dot, *label;
-    const char *messages[] = {"Continuous motion and heart rate, even with screen off.",
-                              "Bluetooth and barometer pause until sport mode is off."};
+    const char *messages[] = {"Heart rate measures for 5-8s every 10s, even with screen off.",
+                              "Bluetooth, compass and ambient sensors pause."};
     const uint32_t colors[] = {UI_BATTERY_GREEN, UI_AMBER};
     uint8_t i;
     ui_label(card, "SPORT MODE", 14, 12, &lv_font_montserrat_10, UI_BLUE);
     s_view.sport.status = ui_badge(card, "READY", 130, 6, UI_MUTED);
-    ui_label(card, "100Hz IMU + Continuous HR", 14, 37, &lv_font_montserrat_10, UI_MUTED);
+    ui_label(card, "100Hz IMU + HR every 10s", 14, 37, &lv_font_montserrat_10, UI_MUTED);
     s_view.sport.button = ui_panel(card, 14, 68, 184, 40, 0x143B33);
     lv_obj_set_style_radius(s_view.sport.button, LV_RADIUS_CIRCLE, 0);
     s_view.sport.label = ui_label(s_view.sport.button, "START SPORT", 0, 0, &lv_font_montserrat_14, UI_TEXT);
@@ -2077,21 +2078,15 @@ static void refresh_bluetooth(void)
     }
 }
 
-/* 手动心率开关：按当前快照取反提交，运动模式下禁用；真正的采样由sensor任务执行。 */
+/* 提交按钮当前显示的动作，避免自动窗口在两次刷新间改变点击含义。 */
 static void heart_toggle_cb(lv_event_t *event)
 {
-    /* 当前心率快照，用于读取enabled状态。 */
-    app_heart_struct heart;
     (void)event;
-    /* 切页中或运动模式(由sensor强制连续测量)时不接受手动启停。 */
     if (s_transition || s_sport_mode != 0)
     {
         return;
     }
-    /* 取当前心率状态快照。 */
-    app_heart_get_snapshot(&heart);
-    /* 按当前开关取反提交，真正采样由sensor任务执行。 */
-    app_heart_set_enabled(!heart.enabled);
+    app_heart_set_enabled(s_view.heart.start_action);
     /* 立即刷新页面，让按钮与状态跟上新请求。 */
     refresh_data();
 }
@@ -2155,6 +2150,7 @@ static void heart_window(void)
     s_view.heart.summary = ui_badge(s_view.heart.card, "STANDBY", 8, 57, UI_MUTED);
     /* 卡片右侧建START按钮文字，尺寸82x36。 */
     s_view.heart.button = ui_label(s_view.heart.card, "START", 118, 27, &lv_font_montserrat_14, UI_BLUE);
+    s_view.heart.start_action = 1;
     lv_obj_set_size(s_view.heart.button, 82, 36);
     /* 按钮底色蓝色、不透明、圆角12像素，顶部内边距10像素，文字居中。 */
     lv_obj_set_style_bg_color(s_view.heart.button, lv_color_hex(UI_BORDER), 0);
@@ -2341,15 +2337,16 @@ static void refresh_heart(void)
     }
     else if (heart.enabled)
     {
-        /* 手动测量进行中：恢复可点击，文案显示STOP。 */
+        /* 手动或自动测量进行中，均可用STOP主动结束。 */
         lv_obj_clear_state(s_view.heart.button, LV_STATE_DISABLED);
         ui_set_label_text(s_view.heart.button, "STOP");
+        s_view.heart.start_action = 0;
     }
     else
     {
-        /* 手动测量未开启：恢复可点击，文案显示START。 */
         lv_obj_clear_state(s_view.heart.button, LV_STATE_DISABLED);
         ui_set_label_text(s_view.heart.button, "START");
+        s_view.heart.start_action = 1;
     }
     interval = app_heart_get_auto_interval();
     for (i = 0; i < 2; ++i)
@@ -3264,6 +3261,14 @@ static void refresh_aht21(void)
             ui_set_label_text(s_view.climate.comfort_label, "--");
             ui_set_text_color(s_view.climate.comfort_label, UI_MUTED);
         }
+    }
+    if (s_sport_mode != 0)
+    {
+        /* 暂停采样时保留上次有效读数，隐藏亮屏采样间隔。 */
+        ui_set_label_text(s_view.climate.status, "PAUSED / SPORT");
+        ui_set_text_color(s_view.climate.status, UI_AMBER);
+        ui_set_label_text_fmt(s_view.climate.samples, "SAMPLES %lu", (unsigned long)snapshot.sample_count);
+        return;
     }
     /* 有错误结果时优先显示错误，并按错误类型细分文字。 */
     if (snapshot.result != AHT21_OK)

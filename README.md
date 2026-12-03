@@ -1,6 +1,6 @@
 # STM32F411 智能手表
 
-基于 STM32F411CEU6、FreeRTOS 和 LVGL 的手表工程，包含 RTC 表盘、蓝牙校时与天气同步、运动与环境传感器、心率采集（手动START/STOP及熄屏每10或1分钟定时）和电池显示。
+基于 STM32F411CEU6、FreeRTOS 和 LVGL 的手表工程，包含 RTC 表盘、蓝牙校时与天气同步、运动与环境传感器、心率采集（手动 START/STOP 及全天每 10 或 1 分钟定时）和电池显示。
 
 普通 APP 和升级 APP 共用低功耗、计步、抬腕、蓝牙及日志源码。默认采用 ECO 省电和静止熄屏 20 Hz MOT，支持 MAG2 椭球磁校准、3250 mV 低压软关机和 STOP 唤醒故障快照。三程序 OTA 由主引导、独立保底和升级 APP 组成，使用 BLE 控制和 SPP 传输固件。各版本的交付记录见[更新记录](#更新记录)，实际电流及佩戴效果待实板测量。
 
@@ -16,8 +16,8 @@
 | 显示与触摸轮询 | 活跃目标周期 10ms；熄屏无按键时等待 PA4/UART/sensor 通知或200ms期限，按键消抖/按住期间保持 20ms，触摸休眠后阻塞 |
 | MPU6050 | 普通档 40Hz 加速度，sensor 每 25ms 取帧用于计步和抬腕。静止熄屏满足条件后进入 20Hz MOT，PB12 或 400ms 心跳唤醒处理。心率需要参考时切到 100Hz，计步按平均 40Hz 消费 |
 | 磁力计 | 指南针页和磁校准启用 LSM303DLHC 加速度与磁场，其他页面和后台休眠。MAG2 椭球校准记录存于 EEPROM，见[磁航向与校准](docs/magnetometer.md) |
-| 心率读取 | 测量期间sensor目标10ms，PPG读取下限30ms；MPU配置100Hz、校准50Hz；心率页通过`10 MIN`/`1 MIN`选择熄屏后台周期并保存到EEPROM，每次测最多10秒、有效BPM即停，与手动START/STOP及SPORT强制连续互不干扰；实际循环率受串行读取和抢占影响，以手机诊断为准 |
-| 温湿度采样 | 所有亮屏页面每1秒采样，熄屏每10分钟采样；AHT测量窗口在采样及恢复完成后即收尾（保留恢复与读回超时），普通待机和SPORT遵守同一屏幕策略，切页不重置周期 |
+| 心率读取 | 测量期间sensor目标10ms，PPG读取下限30ms；MPU配置100Hz、校准50Hz；心率页通过`10 MIN`/`1 MIN`选择日常周期并保存到 EEPROM，亮熄屏共用；SPORT 每 10 秒起测。自动窗口常规测 5 秒，仍在判定心搏时延长，最多 8 秒。手动 START 持续测量，STOP 可结束日常在途测量；实际循环率受串行读取和抢占影响，以手机诊断为准 |
+| 温湿度采样 | 日常亮屏每 1 秒、熄屏每 10 分钟采样；AHT 窗口在采样及恢复完成后收尾，保留恢复与读回超时。SPORT 暂停采样，CLIMATE 保留有效读数并显示 `PAUSED / SPORT`。普通切页不重置周期 |
 | 零偏校准 | 保留 100 帧静止确认和 100 帧平均，50Hz 下约 4 秒；两个阶段超时分别为 6 秒、4 秒 |
 | 电池估算 | 按3.50V/0%和4.05V/100%线性生成12个节点，3.70V为36%、3.80V为55%、3.90V为73%。慢滤波电压3613mV查表为20%，3614mV为21%。电压经VREFINT校准，启动末4次均值初始化1/8、1/256双低通，本次开机百分比只降不升。详见[当前电量曲线](docs/battery-log.md#2026-11-19-电量曲线) |
 | 低压软关机 | 连续 3 次有效原始电压不高于 3250 mV 时，等待在途 EEPROM 页写完成，再释放 PA3 电源锁存。首次低压后每秒复查 |
@@ -100,6 +100,27 @@ python -X utf8 tests/battery_log/run.py
 需要 Python、桌面 GCC；UI 渲染还需要 Pillow。主机测试、Keil 编译和实板测试是三种不同证据，不能相互代替。
 
 ## 更新记录
+
+### 2026-12-03 · 全天自动心率与 SPORT 采样
+
+- **自动心率**　`application/app_heart.c` 的 `app_heart_service()` 从依赖熄屏状态改为亮熄屏共用日常周期。固定 5 秒的试测窗口在低心率时可能早于三个稳定间隔，改为先测 5 秒，届时仍在判定心搏才延长至最多 8 秒。SPORT 每 10 秒起测，MPU 加速度全程保持 100 Hz。
+
+  ~~~diff
+  -else if (s_sleep_mode != 0)
+  +if (s_auto_active != 0)
+  +    if (elapsed >= APP_HEART_AUTO_MAX_MS ||
+  +        (elapsed >= APP_HEART_AUTO_WINDOW_MS && heart_data.state != APP_HEART_MEASURING))
+  ~~~
+
+- **心率按钮**　`application/app_ui.c` 的 `heart_toggle_cb()` 改为提交按钮刷新时记录的动作。自动窗口在两次刷新之间结束或开始时，点击仍按当前显示的 `STOP` 或 `START` 执行。
+
+  ~~~diff
+  -app_heart_set_enabled(!heart.enabled);
+  +app_heart_set_enabled(s_view.heart.start_action);
+  ~~~
+
+- **SPORT 温湿度和休眠**　`application/app_task.c` 仅在 `sleeping == 0 && sporting == 0` 时走亮屏温湿度服务路径，SPORT 取消在途温湿度窗口。`refresh_aht21()` 保留有效读数，显示 `PAUSED / SPORT` 和累计次数。`app_tickless_stop_allowed()` 增加 `app_heart_is_stop_idle()`，覆盖测量与待机重试。
+- **验证**　16 套固件主机回归通过。40、45、50、60 BPM 合成波形在日常与 SPORT 下均为 12/12 个相位出值。普通与 OTA APP 的 Keil 构建均为 0 错误、0 警告。实板出值率和功耗待测。
 
 ### 2026-12-02 · [a35a09a](https://github.com/Mangta517/watch/commit/a35a09a27e46e3adb515c2f3f865085754d21389) · 低功耗补时、传感器调度与 Android OTA 稳定性
 

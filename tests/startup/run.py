@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory(prefix="watch-startup-") as out:
                  "environment_policy", "environment_policy_wrap", "environment_policy_sleep_retry",
                  "reference_recovery", "environment_policy_early", "touch_alloc_failed", "touch_overrun", "planned_reset",
                  "power_background", "power_idle", "power_motion", "power_heart", "power_calibration", "power_heart_calibration",
-                 "sleep_cycle", "sleep_wrap", "sleep_calibration", "sleep_heart_early", "sleep_heart_offset",
+                 "heart_screen", "sleep_cycle", "sleep_wrap", "sleep_calibration", "sleep_heart_offset",
                  "sleep_stationary", "sleep_stationary_wrap", "sleep_stationary_recovery", "sleep_stationary_wake", "sleep_stationary_heart",
                  "sleep_recovery", "sleep_recovery_wrap",
                  "bluetooth_resume", "sport_cycle", "sport_save", "sport_uptime", "sport_weather", "sport_heart", "touch_sleep", "touch_sleep_early",
