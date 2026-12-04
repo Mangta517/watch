@@ -552,13 +552,13 @@ static void sport_tests(void)
     app_heart_service();
     assert(starts == starts_before && stops == stops_before && app_heart_is_stop_idle() == 0);
 
-    tick = phase_ms + 7999;
+    tick = phase_ms + 4999;
     app_heart_service();
     assert(chip_sampling != 0);
     ++tick;
     app_heart_service();
     assert(chip_sampling == 0 && stops == stops_before + 1 && app_heart_is_stop_idle() == 0);
-    assert(app_heart_sleep_wait_ms() == 2000);
+    assert(app_heart_sleep_wait_ms() == 5000);
 
     app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_1MIN);
     app_heart_set_enabled(0);
@@ -589,7 +589,7 @@ static void sport_tests(void)
     begin();
     app_heart_set_sport_mode(1);
     app_heart_service();
-    tick += 8000;
+    tick += 5000;
     app_heart_service();
     assert(chip_sampling == 0);
     app_heart_set_sport_mode(0);
@@ -613,7 +613,7 @@ static void sport_tests(void)
     app_heart_service();
     assert(chip_sampling != 0 && starts == starts_before + 1);
     app_heart_set_sport_mode(0);
-    tick += 8000;
+    tick += 5000;
     app_heart_service();
     assert(chip_sampling == 0);
     puts("PASS: SPORT joins a live automatic window, keeps the 10s cadence, never exports raw data, and restores manual mode after exit.");
@@ -701,14 +701,14 @@ static void auto_interval_tests(void)
     assert(chip_sampling != 0);
     tick += 1000;
     app_heart_set_auto_interval(APP_HEART_AUTO_INTERVAL_10MIN);
-    tick += 6999;
+    tick += 3999;
     app_heart_service();
     assert(chip_sampling != 0);
     ++tick;
     app_heart_service();
-    assert(chip_sampling == 0 && app_heart_sleep_wait_ms() == 593000);
+    assert(chip_sampling == 0 && app_heart_sleep_wait_ms() == 596000);
 
-    tick += 593000;
+    tick += 596000;
     start_result = EM7028_ERROR;
     app_heart_service();
     start_result = EM7028_OK;
@@ -733,14 +733,14 @@ static void auto_interval_tests(void)
     puts("PASS: daily 1/10min fixed phase across tick wrap, 5s windows for valid/flat PPG, last BPM, manual STOP and failed start.");
 }
 
-/* 低心率覆盖不同启动相位，35 BPM 检查未出值时的窗口上限。 */
+/* 不同启动相位下验证低心率出值或未出值时均测满5秒。 */
 static void auto_low_rate_tests(void)
 {
     static const unsigned rates[] = {35, 40, 45, 50, 60};
     app_heart_struct heart;
-    unsigned sport, i, phase, elapsed, period_ms, longest_ms;
+    unsigned sport, i, phase, elapsed, period_ms;
     const char *mode;
-    uint8_t valid_seen;
+    uint16_t last_bpm;
 
     app_heart_init();
     for (sport = 0; sport < 2; ++sport)
@@ -755,47 +755,37 @@ static void auto_low_rate_tests(void)
         }
         for (i = 0; i < sizeof(rates) / sizeof(rates[0]); ++i)
         {
-            longest_ms = 0;
             for (phase = 0; phase < 12; ++phase)
             {
-                valid_seen = 0;
+                app_heart_get_snapshot(&heart);
+                last_bpm = heart.last_bpm;
                 tick += app_heart_sleep_wait_ms();
                 app_heart_service();
                 assert(chip_sampling != 0);
-                for (elapsed = 10; elapsed <= 8000; elapsed += 10)
+                for (elapsed = 10; elapsed < 5000; elapsed += 10)
                 {
                     tick += 10;
                     raw = (uint16_t)(2000.0f + 80.0f * sinf(6.2831853f *
                                      ((float)elapsed * (float)rates[i] / 60000.0f + (float)phase / 12.0f)));
                     app_heart_service();
+                    assert(chip_sampling != 0);
                     app_heart_get_snapshot(&heart);
-                    valid_seen |= heart.state == APP_HEART_VALID;
-                    if (chip_sampling == 0)
+                    if (heart.state == APP_HEART_VALID)
                     {
-                        break;
+                        assert(rates[i] != 35 && heart.bpm >= rates[i] - 1 && heart.bpm <= rates[i] + 1);
+                        last_bpm = heart.bpm;
                     }
                 }
-                assert(elapsed >= 5000 && elapsed <= 8000 && chip_sampling == 0);
-                assert(app_heart_sleep_wait_ms() == period_ms - elapsed);
-                assert(heart.state == APP_HEART_OFF && heart.bpm == 0);
-                if (elapsed > longest_ms)
-                {
-                    longest_ms = elapsed;
-                }
-                if (rates[i] == 35)
-                {
-                    assert(valid_seen == 0);
-                }
-                else
-                {
-                    assert(valid_seen != 0 && heart.last_bpm >= rates[i] - 1 && heart.last_bpm <= rates[i] + 1);
-                }
+                tick += 9;
+                app_heart_service();
+                assert(chip_sampling != 0);
+                ++tick;
+                app_heart_service();
+                app_heart_get_snapshot(&heart);
+                assert(chip_sampling == 0 && app_heart_sleep_wait_ms() == period_ms - 5000);
+                assert(heart.state == APP_HEART_OFF && heart.bpm == 0 && heart.last_bpm == last_bpm);
             }
-            if (rates[i] == 35)
-            {
-                assert(longest_ms == 8000);
-            }
-            printf("PASS: %s %u BPM, 12/12 phase checks, longest %u ms.\n", mode, rates[i], longest_ms);
+            printf("PASS: %s %u BPM, all 12 phases stop at 5000 ms.\n", mode, rates[i]);
         }
     }
 }
@@ -1022,18 +1012,18 @@ int main(int argc, char **argv)
     assert(heart.state == APP_HEART_MEASURING && running == 0);
     app_heart_set_enabled(0);
 
-    /* 默认周期在开机满10分钟起测，缺少足够采样时满8秒结束。 */
+    /* 默认周期在开机满10分钟起测，未得出BPM时仍在5秒结束。 */
     tick += 599999;
     app_heart_service();
     assert(running == 0 && app_heart_sleep_pending() == 0);
     tick += 1;
     app_heart_service();
     assert(running != 0 && chip_sampling != 0);
-    tick += 8000;
+    tick += 5000;
     app_heart_service();
-    assert(running == 0 && chip_sampling == 0 && app_heart_sleep_wait_ms() == 592000);
+    assert(running == 0 && chip_sampling == 0 && app_heart_sleep_wait_ms() == 595000);
     assert(app_heart_is_stop_idle() != 0);
-    puts("PASS: default automatic heart starts 10min after boot and stops by 8s.");
+    puts("PASS: default automatic heart starts 10min after boot and stops at 5s.");
 
     /* 启动 I2C 跨过 6ms 时，轮询和样本时间仍以器件完成启动为起点。 */
     start_delay_ms = 6;
@@ -1371,7 +1361,7 @@ int main(int argc, char **argv)
     tick += 600000;
     app_heart_service();
     stop_result = EM7028_ERROR;
-    tick += 8000;
+    tick += 5000;
     app_heart_service();
     assert(app_heart_sleep_pending() == 0 && app_heart_service() == 0);
     tick += 1000;

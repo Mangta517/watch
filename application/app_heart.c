@@ -20,7 +20,6 @@
 #define APP_HEART_STALE_MS         250
 #define APP_HEART_FAULT_TIMEOUT_MS 500 /* 无有效原始帧的停测门限，独立于UI新鲜度。 */
 #define APP_HEART_AUTO_WINDOW_MS   5000
-#define APP_HEART_AUTO_MAX_MS      8000
 #define APP_HEART_SPORT_PERIOD_MS  10000
 #define APP_HEART_MIN_BEAT_MS      300  /* 200 BPM */
 #define APP_HEART_MAX_BEAT_MS      1500 /* 40 BPM */
@@ -1183,10 +1182,7 @@ uint8_t app_heart_service(void)
     }
     if (s_auto_active != 0)
     {
-        elapsed = now - s_auto_started_ms;
-        /* 低心率需要跨过更多采样时间才能凑齐三个稳定间隔，仍在判定时允许延长。 */
-        if (elapsed >= APP_HEART_AUTO_MAX_MS ||
-            (elapsed >= APP_HEART_AUTO_WINDOW_MS && heart_data.state != APP_HEART_MEASURING))
+        if ((uint32_t)(now - s_auto_started_ms) >= APP_HEART_AUTO_WINDOW_MS)
         {
             s_auto_active = 0;
         }
