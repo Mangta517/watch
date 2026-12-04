@@ -101,6 +101,21 @@ python -X utf8 tests/battery_log/run.py
 
 ## 更新记录
 
+### 2026-12-04 · [d239904](https://github.com/Mangta517/watch/commit/d239904bb28e77fffa7f6ad7aa484899b7b33855) · 自动心率固定测量 5 秒
+
+- **触发条件**　旧版到 5 秒仍在判定心搏时，会延长这一轮，最多测 8 秒。用户选择日常 `1 MIN` 或 `10 MIN`，以及进入 SPORT 时，每轮自动测量统一使用固定的 5 秒窗口。
+- **改动**　`application/app_heart.c` 的 `app_heart_service()` 从传感器启动成功后计时，到 5 秒结束自动测量，无论此时是否已有有效 BPM。`tests/sensors/heart_harness.c` 更新停测边界与低心率用例，`docs/em7028.md`、`docs/low-power.md` 和 `docs/watch-ui.md` 同步现行行为。
+
+  ~~~diff
+  -elapsed = now - s_auto_started_ms;
+  -if (elapsed >= APP_HEART_AUTO_MAX_MS ||
+  -    (elapsed >= APP_HEART_AUTO_WINDOW_MS && heart_data.state != APP_HEART_MEASURING))
+  +if ((uint32_t)(now - s_auto_started_ms) >= APP_HEART_AUTO_WINDOW_MS)
+  ~~~
+
+- **验证结果**　`clock`、`sensors`、`startup`、`ui` 四套主机回归及 Git 空白检查通过。日常与 SPORT 分别覆盖 35、40、45、50、60 BPM 合成波形的 12 个起始相位，均在 5 秒结束。未运行 Keil 构建或实板测试。
+- **剩余问题**　固定窗口可能在低心率或信号不稳定时结束而未取得新值，实际出值率和功耗待实板测量。
+
 ### 2026-12-03 · 全天自动心率与 SPORT 采样
 
 - **自动心率**　`application/app_heart.c` 的 `app_heart_service()` 从依赖熄屏状态改为亮熄屏共用日常周期。固定 5 秒的试测窗口在低心率时可能早于三个稳定间隔，改为先测 5 秒，届时仍在判定心搏才延长至最多 8 秒。SPORT 每 10 秒起测，MPU 加速度全程保持 100 Hz。
