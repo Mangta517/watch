@@ -101,6 +101,45 @@ python -X utf8 tests/battery_log/run.py
 
 ## 更新记录
 
+### 2026-12-08 · [0d112f9](https://github.com/Mangta517/watch/commit/0d112f9213d16ef5a1a35c03fba8e609fc2d568f) · 心率离腕防误报、气压系数恢复与趋势图空槽补齐
+
+- **问题**　离腕在近暗、近满量程、强背景弱纹波或随机光噪声下容易误报 BPM；MCU 热复位时若 EM7028 初始化报错，芯片可能仍在采样且未阻止 STOP；SPL006 原始读成功但补偿超量程时不会累计离线或重读出厂系数；进入 SPORT 停采气压时未取消等待配对的海拔校准请求；心率停测或熄屏暂停后趋势图未按实际经过时间补齐空槽。
+- **改动**　`application/app_heart.c` 新增光强端值保护（`< 128` 或 `> 65407` 立即判 `APP_HEART_NO_SIGNAL` 并重置检测器）、完整周期最低峰谷差（`20` 计数且 ≥ 背景光强 `0.15%`）、低通前 1～3 帧去背景短时自相关（`30%`）及 RR 相对标准差（`12%`）检查；`app_heart_init()` 启动检测到故障时置位 `s_stop_pending = 1`，沿用停测重试待确认待机后再允许 STOP。`application/app_baro.c`、`application/app_baro.h` 将补偿超量程计入连续失败，达离线阈值且原始读成功时触发 `spl006_recover_begin()` 在下个采样窗口重读系数，并新增 `app_baro_cancel_pending_calibration()` 供 `application/app_ui.c` 在进入 SPORT 时取消待定校准请求（保留已生效校准点）。`application/app_ui.c` 与 `application/ui_widgets.c` 在心率停测/无有效值时压入 `LV_CHART_POINT_NONE`，并按实际经过的周期数补齐熄屏或暂停期间的空槽。同步补充 `tests/sensors/`、`tests/ui/` 回归用例及 `README.md`、`docs/em7028.md`、`docs/watch-ui.md`。
+- **代码对照**
+  - 心率离腕判定（`application/app_heart.c` 的 `heart_track_peak()`）。旧版仅要求峰谷差不少于 16 计数；新版同时检查低通前相关性、绝对摆幅 20 计数与相对背景光强 0.15%。
+
+    ~~~diff
+    -if (swing < APP_HEART_MIN_SIGNAL * 2.0f)
+    +if (coherent == 0 || swing < APP_HEART_MIN_SWING || swing < detector.dc * APP_HEART_MIN_SWING_RATIO)
+    ~~~
+
+  - 气压补偿超量程恢复（`application/app_baro.c` 的 `App_Baro_Service()`）。旧版将补偿失败与未就绪一起清零连败计数；新版计入连败，达到离线阈值且原始读成功时安排下个窗口重读出厂系数。
+
+    ~~~diff
+     if (s_err_streak >= APP_BARO_OFFLINE_STREAK)
+     {
+         s_online = 0;
+    +    if (result == 0)
+    +    {
+    +        spl006_recover_begin();
+    +    }
+     }
+    ~~~
+
+  - 趋势图空槽补齐（`application/ui_widgets.c` 的 `ui_trend_update()`）。旧版恢复后只推进一格；新版按经过的周期数补写空点，超过整图跨度时清空历史后写入当前帧。
+
+    ~~~diff
+    -trend->sample_tick = now;
+    +slots = elapsed / trend->sample_period_ms;
+    +trend->sample_tick += slots * trend->sample_period_ms;
+    +if (slots >= UI_TREND_POINTS)
+    +    lv_chart_set_all_value(trend->chart, trend->series, LV_CHART_POINT_NONE);
+    +else
+    +    while (slots > 1) { lv_chart_set_next_value(trend->chart, trend->series, LV_CHART_POINT_NONE); --slots; }
+    ~~~
+- **验证结果**　`sensors`（含新增 `off_wrist`、热复位停测重试、气压系数重读与取消校准）与 `ui`（含趋势图补空槽与 SPORT 取消校准）两套主机回归及 Git 空白检查通过。未运行 Keil 构建或实板测试。
+- **剩余问题**　心率离腕门限与自相关初值在真实桌面与佩戴条件下的误报率、静止与运动出值率，以及气压系数异常恢复的实板表现仍待实测标定。
+
 ### 2026-12-04 · [d239904](https://github.com/Mangta517/watch/commit/d239904bb28e77fffa7f6ad7aa484899b7b33855) · 自动心率固定测量 5 秒
 
 - **触发条件**　旧版到 5 秒仍在判定心搏时，会延长这一轮，最多测 8 秒。用户选择日常 `1 MIN` 或 `10 MIN`，以及进入 SPORT 时，每轮自动测量统一使用固定的 5 秒窗口。
