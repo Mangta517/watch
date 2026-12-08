@@ -49,7 +49,7 @@ static int16_t s_anchor_altitude_m;
 static float s_anchor_temperature_k;
 static uint8_t s_online;             /* 1=快照有效 */
 static uint32_t s_sample_ms;
-static uint8_t s_err_streak; /* 连续总线失败计数 (仅 Service 读写) */
+static uint8_t s_err_streak; /* 连续读取或补偿失败次数 (仅 Service 读写) */
 static app_baro_history_struct s_history; /* 24柱高度历史，锁内推进与复制 */
 static uint32_t s_history_ms;             /* 上一柱的基准时刻，用于补空柱 */
 static uint8_t s_service_valid;           /* 本轮 Service 是否取到有效读数 (仅 sensor 任务读写) */
@@ -234,7 +234,7 @@ void app_baro_get_history(app_baro_history_struct *history)
 }
 
 /* 仅sensor调用：调用驱动读取一组压力与温度原始计数并做温度补偿，换算温度修正后的气压高度。
- * 仅总线失败累计离线连败；未就绪保留快照，超新鲜度门限统一判离线。 */
+ * 读取或补偿连续失败时判离线；未就绪保留快照，由新鲜度门限判定。 */
 void App_Baro_Service(void)
 {
     int32_t praw = 0;  /* 本次读到的原始压力计数，驱动填充。 */
@@ -275,7 +275,7 @@ void App_Baro_Service(void)
             s_baro_data.calibrated_from_phone = s_calibration_from_phone;
             s_baro_data.calibration_state = APP_BARO_CAL_APPLIED;
         }
-        /* 有效帧清零连续总线失败计数，并刷新最近成功采样时刻(ms)。 */
+        /* 有效帧清零连续失败计数，并刷新最近成功采样时刻(ms)。 */
         s_err_streak = 0;
         s_sample_ms = HAL_GetTick();
         s_service_valid = 1;
@@ -286,33 +286,32 @@ void App_Baro_Service(void)
         s_baro_data.temp_raw = traw;
         s_online = 1;
     }
-    else if ((pr == 2) || (tr == 2))
+    else if (result != 0 && pr != 2 && tr != 2)
     {
-        /* 任一路是总线失败：把两个状态字节拼回诊断值(高字节温度)后记录错误。 */
-        app_diag_sensor_record(APP_DIAG_BARO, APP_DIAG_ERROR, pr | ((uint32_t)tr << 8), read_started);
+        app_diag_sensor_record(APP_DIAG_BARO, APP_DIAG_NOT_READY, result, read_started);
+        s_err_streak = 0;
+    }
+    else
+    {
+        uint32_t detail = result;
+        if (result == 0)
+        {
+            detail = 0x10000; /* 原始帧已读出，补偿气压超出量程。 */
+        }
+        app_diag_sensor_record(APP_DIAG_BARO, APP_DIAG_ERROR, detail, read_started);
         if (s_err_streak < APP_BARO_OFFLINE_STREAK)
         {
             ++s_err_streak;
         }
         if (s_err_streak >= APP_BARO_OFFLINE_STREAK)
         {
-            /* 连续 3 次总线失败：加锁把在线标志清 0，快照数值保留。 */
             s_online = 0;
+            if (result == 0)
+            {
+                /* 原始读成功不会触发总线恢复；下个采样窗口重新读取出厂系数。 */
+                spl006_recover_begin();
+            }
         }
-    }
-    else
-    {
-        if (pr == 1 || tr == 1)
-        {
-            /* 器件尚未转换好：记未就绪诊断，不算总线故障。 */
-            app_diag_sensor_record(APP_DIAG_BARO, APP_DIAG_NOT_READY, pr | ((uint32_t)tr << 8), read_started);
-        }
-        else
-        {
-            /* 读数状态不属于未就绪或总线失败，但补偿未成功，以0x10000记录错误。 */
-            app_diag_sensor_record(APP_DIAG_BARO, APP_DIAG_ERROR, 0x10000, read_started);
-        }
-        s_err_streak = 0; /* 未就绪/补偿失败不是总线故障，不累计离线连败 */
     }
     if (s_baro_data.calibration_state == APP_BARO_CAL_PENDING)
     {
@@ -380,6 +379,21 @@ uint8_t app_baro_calibration_pending(void)
     pending = s_baro_data.calibration_state == APP_BARO_CAL_PENDING;
     baro_unlock();
     return pending;
+}
+
+/* SPORT 停采时撤销未配对的高度；已有校准点继续生效。 */
+void app_baro_cancel_pending_calibration(void)
+{
+    baro_lock();
+    if (s_baro_data.calibration_state == APP_BARO_CAL_PENDING)
+    {
+        s_baro_data.calibration_state = APP_BARO_CAL_NONE;
+        if (s_anchor_pressure_pa != 0)
+        {
+            s_baro_data.calibration_state = APP_BARO_CAL_APPLIED;
+        }
+    }
+    baro_unlock();
 }
 
 /* 清除本次开机的校准点与待处理请求，并按当前气象参考重新计算海拔。 */

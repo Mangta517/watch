@@ -2,6 +2,7 @@
 #include "app_heart.h"
 #include "bl24c02.h"
 #include "em7028.h"
+#include "imu_types.h"
 #include "main.h"
 #include "FreeRTOS.h"
 #include "semphr.h"
@@ -26,7 +27,7 @@ static unsigned reads;
 static unsigned starts;
 static unsigned stops;
 static uint8_t expect_rejected;
-static em7028_fault read_fault = {EM7028_FAULT_READ, 0x29, 0};
+static em7028_fault read_fault;
 extern uint32_t host_heart_fault_diag;
 
 static uint8_t eeprom[BL24C02_CAPACITY_BYTES];
@@ -214,6 +215,113 @@ static void begin(void)
     app_heart_service();
     app_heart_set_enabled(1);
     app_heart_service();
+}
+
+static void still_sample(uint16_t value, app_heart_struct *heart)
+{
+    tick += 30;
+    raw = value;
+    app_heart_motion_update(0, 0, MPU6050_ACCEL_LSB_PER_G, tick);
+    app_heart_service();
+    app_heart_get_snapshot(heart);
+}
+
+static void off_wrist_tests(void)
+{
+    static const struct
+    {
+        uint16_t background, amplitude;
+    } ripples[] = {{64, 32}, {65470, 55}, {48000, 22}, {3000, 12}};
+    app_heart_struct heart;
+    uint32_t noise = 9135;
+    unsigned i, elapsed, pulse_ms;
+    float phase;
+
+    app_heart_init();
+    /* 强反光下的微小周期扰动走真实的5秒日常窗口，不能留下第一笔历史心率。 */
+    tick += app_heart_sleep_wait_ms();
+    app_heart_service();
+    for (elapsed = 30; elapsed < 5000; elapsed += 30)
+    {
+        still_sample((uint16_t)(48000.0f + 22.0f * sinf(6.2831853f * (float)elapsed / 660.0f)), &heart);
+        assert(heart.enabled && heart.state != APP_HEART_VALID && heart.bpm == 0 && heart.last_bpm == 0);
+    }
+    tick += 20;
+    app_heart_service();
+    app_heart_get_snapshot(&heart);
+    assert(!chip_sampling && heart.state == APP_HEART_OFF && heart.last_bpm == 0);
+
+    for (i = 0; i < sizeof(ripples) / sizeof(ripples[0]); ++i)
+    {
+        begin();
+        for (elapsed = 30; elapsed <= 30000; elapsed += 30)
+        {
+            phase = 6.2831853f * (float)elapsed / 660.0f;
+            still_sample((uint16_t)(ripples[i].background + ripples[i].amplitude * sinf(phase)), &heart);
+            assert(heart.state != APP_HEART_VALID && heart.bpm == 0 && heart.last_bpm == 0);
+        }
+        assert(heart.state == APP_HEART_NO_SIGNAL);
+    }
+
+    begin();
+    for (elapsed = 30; elapsed <= 30000; elapsed += 30)
+    {
+        noise = 1664525U * noise + 1013904223U;
+        still_sample((uint16_t)(30000.0f + 70.0f * ((float)(noise >> 16) / 32767.5f - 1.0f)), &heart);
+        assert(heart.state != APP_HEART_VALID && heart.bpm == 0 && heart.last_bpm == 0);
+    }
+    begin();
+    for (i = 0; i < 2; ++i)
+    {
+        if (i != 0)
+        {
+            for (elapsed = 30; elapsed <= 12000; elapsed += 30)
+            {
+                still_sample((uint16_t)(30000.0f + 160.0f * sinf(6.2831853f * (float)elapsed / 750.0f)), &heart);
+            }
+            assert(heart.state == APP_HEART_VALID && heart.bpm == 80);
+        }
+        for (elapsed = 30; elapsed <= 30000; elapsed += 30)
+        {
+            /* 两个光脉冲间隔交替为600/810ms；已建立的心率也要退出跟踪。 */
+            pulse_ms = elapsed % (600 + 810);
+            if (pulse_ms >= 600)
+            {
+                pulse_ms -= 600;
+            }
+            phase = ((float)pulse_ms - 150.0f) / 65.0f;
+            still_sample((uint16_t)(30000.0f + 240.0f * expf(-phase * phase)), &heart);
+            if (i == 0 || elapsed >= 3000)
+            {
+                assert(heart.state != APP_HEART_VALID && heart.bpm == 0);
+            }
+            if (i == 0)
+            {
+                assert(heart.last_bpm == 0);
+            }
+        }
+    }
+
+    /* 同一反光背景、相同静止姿态：脉搏消失后撤销实时值，重新贴合能在同次START内恢复。 */
+    begin();
+    for (i = 0; i < 2; ++i)
+    {
+        for (elapsed = 30; elapsed <= 12000; elapsed += 30)
+        {
+            still_sample((uint16_t)(48000.0f + 160.0f * sinf(6.2831853f * (float)elapsed / 750.0f)), &heart);
+        }
+        assert(heart.state == APP_HEART_VALID && heart.bpm == 80 && heart.last_bpm == 80);
+        for (elapsed = 30; elapsed <= 12000; elapsed += 30)
+        {
+            still_sample((uint16_t)(48000.0f + 22.0f * sinf(6.2831853f * (float)elapsed / 660.0f)), &heart);
+            assert(heart.last_bpm == 80);
+            if (elapsed >= 2700)
+            {
+                assert(heart.state != APP_HEART_VALID && heart.bpm == 0);
+            }
+        }
+    }
+    puts("PASS: off-wrist ripples, random light and irregular peaks reject new BPM; still pulse reacquires and last BPM survives.");
 }
 
 static void wave(unsigned bpm, unsigned duration_ms, float amplitude)
@@ -500,7 +608,7 @@ static void recovery_tests(void)
     raw = 65531;
     app_heart_service();
     assert(app_heart_read_samples(&sample, 1) == 1 && sample.raw == 65531);
-    assert(sample.state == APP_HEART_MEASURING && sample.bpm == 0 && sample.interval_ms == 0 && sample.filtered == 0.0f);
+    assert(sample.state == APP_HEART_NO_SIGNAL && sample.bpm == 0 && sample.interval_ms == 0 && sample.filtered == 0.0f);
     tick += 30;
     raw = 2000;
     app_heart_service();
@@ -737,8 +845,10 @@ static void auto_interval_tests(void)
 static void auto_low_rate_tests(void)
 {
     static const unsigned rates[] = {35, 40, 45, 50, 60};
+    /* 同一组合成波形在原5秒窗口内达到的出值相位数，收紧离腕判定后也应达到。 */
+    static const unsigned min_valid_phases[] = {0, 0, 0, 1, 9};
     app_heart_struct heart;
-    unsigned sport, i, phase, elapsed, period_ms;
+    unsigned sport, i, phase, elapsed, period_ms, valid_phases;
     const char *mode;
     uint16_t last_bpm;
 
@@ -755,8 +865,10 @@ static void auto_low_rate_tests(void)
         }
         for (i = 0; i < sizeof(rates) / sizeof(rates[0]); ++i)
         {
+            valid_phases = 0;
             for (phase = 0; phase < 12; ++phase)
             {
+                uint8_t got_bpm = 0;
                 app_heart_get_snapshot(&heart);
                 last_bpm = heart.last_bpm;
                 tick += app_heart_sleep_wait_ms();
@@ -773,6 +885,7 @@ static void auto_low_rate_tests(void)
                     if (heart.state == APP_HEART_VALID)
                     {
                         assert(rates[i] != 35 && heart.bpm >= rates[i] - 1 && heart.bpm <= rates[i] + 1);
+                        got_bpm = 1;
                         last_bpm = heart.bpm;
                     }
                 }
@@ -784,8 +897,10 @@ static void auto_low_rate_tests(void)
                 app_heart_get_snapshot(&heart);
                 assert(chip_sampling == 0 && app_heart_sleep_wait_ms() == period_ms - 5000);
                 assert(heart.state == APP_HEART_OFF && heart.bpm == 0 && heart.last_bpm == last_bpm);
+                valid_phases += got_bpm;
             }
-            printf("PASS: %s %u BPM, all 12 phases stop at 5000 ms.\n", mode, rates[i]);
+            assert(valid_phases >= min_valid_phases[i]);
+            printf("PASS: %s %u BPM, %u/12 phases yield BPM, all stop at 5000 ms.\n", mode, rates[i], valid_phases);
         }
     }
 }
@@ -964,6 +1079,11 @@ int main(int argc, char **argv)
     unsigned i;
     static const unsigned rates[] = {40, 60, 90, 120, 180, 200};
     static const unsigned rejected_rates[] = {30, 35, 220, 250, 500};
+    if (argc > 1 && strcmp(argv[1], "off_wrist") == 0)
+    {
+        off_wrist_tests();
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "allocation_failed") == 0)
     {
         allocation_failed = 1;
@@ -998,13 +1118,26 @@ int main(int argc, char **argv)
     }
     app_heart_get_snapshot(&heart);
     assert(heart.state == APP_HEART_ERROR && heart.bpm == 0);
-    read_fault = (em7028_fault){EM7028_FAULT_CONFIG, 0x0D, 0xFF};
+    /* MCU热复位，芯片保留HRS位，启动时未能清除并确认待机。 */
+    chip_sampling = 1;
+    read_fault = (em7028_fault){EM7028_FAULT_CONFIG, 0x01, 0x08};
     app_heart_init();
     app_heart_service();
     app_heart_get_snapshot(&heart);
     assert(heart.state == APP_HEART_ERROR && running == 0);
-    assert(heart.fault.kind == EM7028_FAULT_CONFIG && heart.fault.reg == 0x0D && heart.fault.value == 0xFF);
-    assert(host_heart_fault_diag == 0xFF0D0402);
+    assert(heart.fault.kind == EM7028_FAULT_CONFIG && heart.fault.reg == 0x01 && heart.fault.value == 0x08);
+    assert(host_heart_fault_diag == 0x08010402);
+    stop_result = EM7028_ERROR;
+    tick += 999;
+    assert(app_heart_service() == 0 && stops == 0 && !app_heart_is_stop_idle());
+    ++tick;
+    assert(app_heart_service() == 1 && stops == 1 && chip_sampling && !app_heart_is_stop_idle());
+    stop_result = EM7028_OK;
+    tick += 1000;
+    assert(app_heart_service() == 1 && stops == 2 && !chip_sampling && app_heart_is_stop_idle());
+    app_heart_get_snapshot(&heart);
+    assert(heart.fault.kind == EM7028_FAULT_CONFIG && heart.fault.value == 0x08);
+    assert(app_heart_sleep_wait_ms() == 598000);
     puts("PASS: startup fault is available to the BLE snapshot and existing diagnostic result before manual START.");
     assert(app_heart_get_auto_interval() == APP_HEART_AUTO_INTERVAL_10MIN);
     app_heart_set_enabled(1);
@@ -1013,7 +1146,7 @@ int main(int argc, char **argv)
     app_heart_set_enabled(0);
 
     /* 默认周期在开机满10分钟起测，未得出BPM时仍在5秒结束。 */
-    tick += 599999;
+    tick += app_heart_sleep_wait_ms() - 1;
     app_heart_service();
     assert(running == 0 && app_heart_sleep_pending() == 0);
     tick += 1;

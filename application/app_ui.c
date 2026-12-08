@@ -1422,6 +1422,7 @@ static void sport_mode_cb(lv_event_t *event)
     s_sport_mode = s_sport_mode == 0;
     if (s_sport_mode != 0)
     {
+        app_baro_cancel_pending_calibration();
         /* 进入运动模式，按钮改为停止并更新ACTIVE状态。 */
         ui_set_label_text(s_view.sport.label, "STOP SPORT");
         lv_obj_set_style_bg_color(s_view.sport.button, lv_color_hex(0x3A222D), 0);
@@ -2270,9 +2271,9 @@ static void refresh_heart(void)
     {
         ui_trend_update(&s_view.heart.trend, (lv_coord_t)heart.bpm, 0);
     }
-    else if (heart.enabled != 0)
+    else
     {
-        /* 测量期间的无效帧留空，待机期间保留最近一次测量趋势。 */
+        /* 停测和无有效值的秒都留空，最右柱始终对应当前时间。 */
         ui_trend_update(&s_view.heart.trend, LV_CHART_POINT_NONE, 0);
     }
     /* 状态有效时显示BPM数值，摘要行写TRACKING。 */

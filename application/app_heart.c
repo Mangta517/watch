@@ -25,6 +25,11 @@
 #define APP_HEART_MAX_BEAT_MS      1500 /* 40 BPM */
 #define APP_HEART_BEAT_TIMEOUT     2500
 #define APP_HEART_MIN_SIGNAL       8.0f /* 峰谷反向变化的最小幅度；单位 ADC 计数 */
+#define APP_HEART_ADC_MARGIN       128   /* 16位光强在两端各保留的计数余量。 */
+#define APP_HEART_MIN_SWING        20.0f /* 完整心搏的最小滤波峰谷差，ADC计数。 */
+#define APP_HEART_MIN_SWING_RATIO  0.0015f /* 峰谷差还需达到背景光强的0.15%。 */
+#define APP_HEART_MIN_CORRELATION  0.30f /* 去背景原始波形的短时自相关，相对于交流功率。 */
+#define APP_HEART_ACQUIRE_RR_CV    0.12f /* 建立新心率时，三个RR间隔的相对标准差上限。 */
 #define APP_HEART_STABLE_BEATS     3
 #define APP_HEART_RR_TOLERANCE     0.35f /* 单路原始峰间隔容差；最终平滑周期仍检查25%连续性 */
 #define APP_HEART_MIN_BPM          40
@@ -75,6 +80,7 @@ typedef struct
     float optical;
     float filtered;
     float amplitude;
+    float ac_history[3], ac_correlation[3], ac_power;
     uint32_t warmup_tick;
     uint32_t output_beat_tick;
     float output_interval_ms;
@@ -215,6 +221,7 @@ static void heart_fail(app_heart_struct *data)
 static void heart_reset_peaks(uint32_t now)
 {
     unsigned i;
+    detector.output_interval_ms = 0.0f;
     /* 把五组门限的峰谷/周期状态全部清零。 */
     memset(detector.peaks, 0, sizeof(detector.peaks));
     for (i = 0; i < APP_HEART_GATE_COUNT; ++i)
@@ -224,6 +231,29 @@ static void heart_reset_peaks(uint32_t now)
         /* 峰值时刻对齐到本次采样时刻。 */
         detector.peaks[i].peak_tick = now;
     }
+}
+
+/* 在低通前比较相隔1～3帧的交流光强，避免把随机光噪声经低通形成的圆滑峰误认作心搏。 */
+static uint8_t heart_signal_coherent(float ac, float gain)
+{
+    float limit;
+    unsigned i;
+    uint8_t coherent = 0;
+
+    detector.ac_power += gain * (ac * ac - detector.ac_power);
+    limit = detector.ac_power * APP_HEART_MIN_CORRELATION;
+    for (i = 0; i < 3; ++i)
+    {
+        detector.ac_correlation[i] += gain * (ac * detector.ac_history[i] - detector.ac_correlation[i]);
+        if (detector.ac_correlation[i] > limit)
+        {
+            coherent = 1;
+        }
+    }
+    detector.ac_history[2] = detector.ac_history[1];
+    detector.ac_history[1] = detector.ac_history[0];
+    detector.ac_history[0] = ac;
+    return coherent;
 }
 
 /* 仅sensor任务在取得新MPU帧后调用；加速度换算成g后维护基线与高通/低通，
@@ -398,7 +428,7 @@ static uint8_t heart_find_local_peak(uint32_t now, uint32_t *peak_tick)
 }
 
 /* 每个门限独立记录峰谷和周期；波峰还须通过局部极大值检查。 */
-static void heart_track_peak(heart_peak_struct *peak, float factor, uint32_t now, uint8_t local_peak, uint32_t local_peak_tick)
+static void heart_track_peak(heart_peak_struct *peak, float factor, uint32_t now, uint8_t local_peak, uint32_t local_peak_tick, uint8_t coherent)
 {
     float threshold = peak->swing * factor; /* 本门限的判定幅度：近期摆幅乘该路门限系数。 */
     float swing;
@@ -474,9 +504,9 @@ static void heart_track_peak(heart_peak_struct *peak, float factor, uint32_t now
     /* 结束本周期武装，下一谷从当前值重新开始。 */
     peak->armed = 0;
     peak->trough = detector.filtered;
-    if (swing < APP_HEART_MIN_SIGNAL * 2.0f)
+    if (coherent == 0 || swing < APP_HEART_MIN_SWING || swing < detector.dc * APP_HEART_MIN_SWING_RATIO)
     {
-        /* 摆幅不足16计数：视为无效拍，清掉连续拍统计但保留门限起点。 */
+        /* 只用波形相关且摆幅足够的完整峰谷累计间隔；峰间较平的片段仍可跟踪下一拍的谷底。 */
         peak->have_beat = 0;
         peak->stable_beats = 0;
         peak->swing = 0.0f;
@@ -561,16 +591,32 @@ static void heart_process(uint16_t raw, uint32_t now, uint32_t elapsed, app_hear
 {
     heart_peak_struct *best = NULL; /* 当前RR方差最小的候选门限。 */
     float best_variance = 0.0f; /* 对应候选的RR方差。 */
-    float mean, variance, difference; /* RR均值、方差与单点偏差。 */
+    float mean, variance, difference, rr_limit; /* RR均值、方差、单点偏差和允许的标准差。 */
+    float gain, ac;
     uint16_t jump_limit, raw_difference; /* 本帧突变门限与相邻原始值绝对差，单位ADC计数。 */
     uint16_t bpm; /* 候选门限换算出的心率。 */
     unsigned i, j; /* i遍历五组门限，j遍历RR缓冲。 */
     uint8_t active = 0; /* 任一门限已有心跳时为1。 */
     uint8_t local_peak; /* 本帧是否确认为局部峰。 */
+    uint8_t coherent, tracking;
     uint32_t local_peak_tick = 0; /* 局部峰对应时刻，单位ms。 */
     /* 先把本帧原始值与采样时刻写入对外结果。 */
     data->raw = raw;
     data->sample_ms = now;
+    if (raw < APP_HEART_ADC_MARGIN || raw > UINT16_MAX - APP_HEART_ADC_MARGIN)
+    {
+        /* 光强贴近量程端点时立即撤销本次读数；回到可用量程后从首帧重新预热。 */
+        if (detector.seeded != 0)
+        {
+            memset(&detector, 0, sizeof(detector));
+        }
+        detector.dc = (float)raw;
+        data->signal_x10 = 0;
+        data->interval_ms = 0;
+        data->bpm = 0;
+        data->state = APP_HEART_NO_SIGNAL;
+        return;
+    }
     if (raw > detector.previous_raw)
     {
         /* 原始值上升：差值取新减旧。 */
@@ -588,13 +634,10 @@ static void heart_process(uint16_t raw, uint32_t now, uint32_t elapsed, app_hear
         /* 门限下限固定为1024计数：低于此值一律按1024处理。 */
         jump_limit = APP_HEART_JUMP_COUNTS;
     }
-    /* 极值/大幅阶跃重建基线；上一帧滤波偏移也覆盖多帧累计的接触变化。原始值仍照常导出。 */
-    if (raw == 0 || raw == UINT16_MAX ||
-        (detector.seeded != 0 &&
-         (raw_difference > jump_limit ||
-          (fabsf(detector.optical) > APP_HEART_JUMP_COUNTS && fabsf(detector.optical) > detector.dc * 0.25f))))
+    /* 大幅阶跃或多帧累计的光强偏移都需重建基线。 */
+    if (detector.seeded != 0 && (raw_difference > jump_limit ||
+        (fabsf(detector.optical) > APP_HEART_JUMP_COUNTS && fabsf(detector.optical) > detector.dc * 0.25f)))
     {
-        /* 判定为接触跳变/饱和：整个检测器状态(含滤波、窗口、五组峰、运动拟合)清零。 */
         memset(&detector, 0, sizeof(detector));
     }
     if (detector.seeded == 0)
@@ -620,28 +663,21 @@ static void heart_process(uint16_t raw, uint32_t now, uint32_t elapsed, app_hear
         data->signal_x10 = 0;
         data->interval_ms = 0;
         data->bpm = 0;
-        if (raw == 0 || raw == UINT16_MAX)
-        {
-            /* 原始值处于极值：判定无有效信号。 */
-            data->state = APP_HEART_NO_SIGNAL;
-        }
-        else
-        {
-            /* 原始值正常：仍在预热测量中。 */
-            data->state = APP_HEART_MEASURING;
-        }
+        data->state = APP_HEART_MEASURING;
         return;
     }
     /* 背景基线按约1.5秒时间常数跟踪原始值。 */
-    detector.dc += (float)elapsed / (1500.0f + (float)elapsed) * ((float)raw - detector.dc);
+    gain = (float)elapsed / (1500.0f + (float)elapsed);
+    detector.dc += gain * ((float)raw - detector.dc);
+    ac = (float)raw - detector.dc;
+    coherent = heart_signal_coherent(ac, gain);
     /* 去背景后的交流分量按约70ms时间常数低通。 */
-    detector.optical += (float)elapsed / (70.0f + (float)elapsed) * ((float)raw - detector.dc - detector.optical);
+    detector.optical += (float)elapsed / (70.0f + (float)elapsed) * (ac - detector.optical);
     if (heart_remove_motion(now, elapsed) != 0)
     {
         /* 运动滤波尚在稳定期或原信号几乎全被运动参考拟合：本轮不判峰，清窗口与输出周期。 */
         heart_reset_peaks(now);
         detector.window_count = detector.window_next = 0;
-        detector.output_interval_ms = 0.0f;
         detector.amplitude = 0.0f;
         data->bpm = data->interval_ms = 0;
         data->signal_x10 = 0;
@@ -654,16 +690,20 @@ static void heart_process(uint16_t raw, uint32_t now, uint32_t elapsed, app_hear
     data->signal_x10 = (uint32_t)(detector.amplitude * 10.0f + 0.5f);
     /* 把当前采样写入窗口，再判断窗口中心历史点是否为局部峰，并取回其时刻。 */
     local_peak = heart_find_local_peak(now, &local_peak_tick);
+    if (coherent == 0 && detector.output_interval_ms != 0.0f)
+    {
+        heart_reset_peaks(now);
+    }
+    tracking = detector.output_interval_ms != 0.0f && (uint32_t)(now - detector.output_beat_tick) <= APP_HEART_BEAT_TIMEOUT;
     for (i = 0; i < APP_HEART_GATE_COUNT; ++i)
     {
         /* 逐个门限更新本帧峰谷与周期。 */
         heart_peak_struct *peak = &detector.peaks[i];
-        heart_track_peak(peak, heart_gate_factors[i], now, local_peak, local_peak_tick);
+        heart_track_peak(peak, heart_gate_factors[i], now, local_peak, local_peak_tick, coherent);
         /* 汇总是否有任一门限已建立心跳。 */
         active |= peak->have_beat;
-        if (peak->stable_beats < APP_HEART_STABLE_BEATS)
+        if (coherent == 0 || peak->stable_beats < APP_HEART_STABLE_BEATS)
         {
-            /* 连续相近间隔不足3拍：该门限尚不可输出。 */
             continue;
         }
         /* 周期换算为BPM并四舍五入。 */
@@ -674,8 +714,7 @@ static void heart_process(uint16_t raw, uint32_t now, uint32_t elapsed, app_hear
             continue;
         }
         /* 最近有效周期仍新鲜时，只在原25%周期容差内选优；失去连续性就重新测量。 */
-        if (detector.output_interval_ms != 0.0f && (uint32_t)(now - detector.output_beat_tick) <= APP_HEART_BEAT_TIMEOUT &&
-            fabsf(peak->interval_ms - detector.output_interval_ms) > detector.output_interval_ms * 0.25f)
+        if (tracking != 0 && fabsf(peak->interval_ms - detector.output_interval_ms) > detector.output_interval_ms * 0.25f)
         {
             /* 与近期输出周期偏差超过25%：视为不连续，跳过。 */
             continue;
@@ -692,6 +731,19 @@ static void heart_process(uint16_t raw, uint32_t now, uint32_t elapsed, app_hear
             /* 累加各RR与均值的偏差平方，得到总体方差。 */
             difference = peak->rr[j] - mean;
             variance += difference * difference / (float)APP_HEART_STABLE_BEATS;
+        }
+        rr_limit = mean * APP_HEART_ACQUIRE_RR_CV;
+        if (variance > rr_limit * rr_limit)
+        {
+            /* 三个RR按时间为旧、中、新。跟踪时允许一次变速，但连续两次大幅变化不能维持有效值。 */
+            unsigned oldest = peak->rr_next;
+            unsigned middle = (oldest + 1) % APP_HEART_STABLE_BEATS;
+            unsigned newest = (middle + 1) % APP_HEART_STABLE_BEATS;
+            if (tracking == 0 || (fabsf(peak->rr[middle] - peak->rr[oldest]) > rr_limit &&
+                                  fabsf(peak->rr[newest] - peak->rr[middle]) > rr_limit))
+            {
+                continue;
+            }
         }
         /* 方差相等时选较高门限，减少重复识别小次峰。 */
         if (best == NULL || variance <= best_variance)
@@ -894,7 +946,9 @@ void app_heart_init(void)
     em7028_get_fault(&heart_data.fault);
     if (heart_data.fault.kind != EM7028_FAULT_NONE)
     {
-        /* 启动时已有器件故障：对外状态直接置错误并上报诊断。 */
+        /* MCU复位时器件可能仍在采样；沿用停测重试，确认待机后才允许STOP。 */
+        s_stop_pending = 1;
+        s_stop_retry_ms = HAL_GetTick();
         heart_data.state = APP_HEART_ERROR;
         app_diag_heart_fault((uint8_t)heart_data.fault.kind, heart_data.fault.reg, heart_data.fault.value);
     }

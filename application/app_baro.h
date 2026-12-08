@@ -83,6 +83,8 @@ extern "C"
     uint8_t app_baro_calibrate_altitude(int16_t altitude_m, uint8_t from_phone);
     /* 查询是否有待处理的已知海拔校准请求: 1=等待下一次采样校准; 0=无。 */
     uint8_t app_baro_calibration_pending(void);
+    /* SPORT 停止气压采样时，取消等待新气压的校准请求。 */
+    void app_baro_cancel_pending_calibration(void);
     /* 清除本次开机的校准点和待处理请求，回到气象参考。 */
     void app_baro_reset_calibration(void);
 

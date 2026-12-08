@@ -84,6 +84,7 @@ with tempfile.TemporaryDirectory(prefix="watch-sensors-") as out:
                   "tests/sensors/heart_harness.c", "application/app_heart.c", "-lm", "-o", service_exe]
     subprocess.run(heart_args, cwd=root, check=True)
     subprocess.run([service_exe, "telemetry_off"], cwd=root, check=True)
+    subprocess.run([service_exe, "off_wrist"], cwd=root, check=True)
     subprocess.run([service_exe, "auto_low_rate"], cwd=root, check=True)
     subprocess.run(heart_args + ["-DAPP_DEBUG_TELEMETRY=1"], cwd=root, check=True)
     subprocess.run([service_exe], cwd=root, check=True)

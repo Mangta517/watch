@@ -685,6 +685,13 @@ uint8_t app_baro_calibrate_altitude(int16_t altitude_m, uint8_t from_phone)
     host_baro_calibration = APP_BARO_CAL_PENDING;
     return 0;
 }
+void app_baro_cancel_pending_calibration(void)
+{
+    if (host_baro_calibration == APP_BARO_CAL_PENDING)
+    {
+        host_baro_calibration = APP_BARO_CAL_NONE;
+    }
+}
 void app_baro_reset_calibration(void)
 {
     host_baro_calibration = APP_BARO_CAL_NONE;
@@ -2550,6 +2557,21 @@ int main(int argc, char **argv)
             lv_obj_scroll_to_view(lv_obj_get_parent(s_view.heart.trend.chart), LV_ANIM_OFF);
             advance(30);
             screenshot("heart_history");
+            app_heart_set_enabled(0);
+            advance(1000);
+            assert(trend_latest(&s_view.heart.trend) == LV_CHART_POINT_NONE);
+            assert(strcmp(lv_label_get_text(s_view.heart.summary), "STANDBY") == 0);
+            /* UI暂停超过整张图的跨度，恢复时仅当前一柱有新读数。 */
+            host_tick += 30000;
+            host_heart.enabled = 1;
+            host_heart.state = APP_HEART_VALID;
+            host_heart.bpm = 72;
+            refresh_data();
+            assert(trend_latest(&s_view.heart.trend) == 72);
+            for (i = 0; i < UI_TREND_POINTS - 1; ++i)
+            {
+                assert(s_view.heart.trend.series->y_points[(s_view.heart.trend.series->start_point + i) % UI_TREND_POINTS] == LV_CHART_POINT_NONE);
+            }
             lv_obj_scroll_to_y(s_body, 0, LV_ANIM_OFF);
             host_heart.bpm = 72;
         }
@@ -2723,7 +2745,9 @@ int main(int argc, char **argv)
         open_feature(PAGE_SPORT);
         assert(s_view.sport.button != NULL && strcmp(lv_label_get_text(s_view.sport.label), "START SPORT") == 0);
         assert_in_body(s_view.sport.button);
+        assert(app_baro_calibrate_altitude(100, 0) == 0);
         tap_object(s_view.sport.button);
+        assert(host_baro_calibration == APP_BARO_CAL_NONE);
         assert(s_sport_mode != 0 && host_sport != 0 && host_bt_powered == 0);
         assert(strcmp(lv_label_get_text(s_view.sport.label), "STOP SPORT") == 0);
         assert(strcmp(lv_label_get_text(s_view.sport.status), "ACTIVE") == 0);

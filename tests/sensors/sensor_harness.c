@@ -1246,8 +1246,18 @@ static void baro_calibration_tests(void)
     App_Baro_GetSnapshot(&sample);
     assert(sample.calibration_state == APP_BARO_CAL_FAILED && fabsf(sample.alt_m - calibrated_altitude) < 0.01f);
     assert(app_baro_calibrate_altitude(110, 0) == 0);
+    app_baro_cancel_pending_calibration();
+    /* SPORT结束后恢复取样，保留先前已应用的手机校准点。 */
+    tick += 30 * 60000;
+    App_Baro_Service();
+    assert(!app_baro_calibration_pending() && App_Baro_GetSnapshot(&sample));
+    assert(sample.calibration_state == APP_BARO_CAL_APPLIED && sample.calibrated_from_phone);
+    assert(fabsf(sample.alt_m - calibrated_altitude) < 0.01f);
     app_baro_reset_calibration();
+    assert(app_baro_calibrate_altitude(110, 0) == 0);
+    app_baro_cancel_pending_calibration();
     assert(!app_baro_calibration_pending());
+    assert(App_Baro_GetSnapshot(&sample) && sample.calibration_state == APP_BARO_CAL_NONE);
     app_baro_set_reference(101325, 0, 0);
     regs[SPL006_ADDR][SPL06_C00_BYTE1] = 0x6A;
     regs[SPL006_ADDR][SPL06_C00_BYTE0] = 0;
@@ -1267,10 +1277,25 @@ static void baro_calibration_tests(void)
     App_Baro_Service();
     App_Baro_GetSnapshot(&sample);
     assert(sample.pressure_pa == 100000 && fabsf(sample.alt_m + 50.0f) < 0.2f);
+    /* 芯片寄存器恢复正常，驱动仍缓存之前读错的系数，靠采样窗口内的恢复重读。 */
     regs[SPL006_ADDR][SPL06_C00_BYTE2] = 0x18;
     regs[SPL006_ADDR][SPL06_C00_BYTE1] = 0x6A;
-    assert(spl006_init() == 0);
-    regs[SPL006_ADDR][SPL06_MEAS_CFG] = SPL06_PRS_RDY | SPL06_TMP_RDY;
+    for (unsigned window = 0; window < 3; ++window)
+    {
+        assert(spl006_set_sleep(1) == 0);
+        tick += APP_BARO_SAMPLE_PERIOD_MS - 1600;
+        assert(spl006_set_sleep(0) == 0);
+        for (unsigned step = 0; step < 64; ++step)
+        {
+            tick += 25;
+            app_baro_recover_step(tick);
+        }
+        regs[SPL006_ADDR][SPL06_MEAS_CFG] = SPL06_PRS_RDY | SPL06_TMP_RDY;
+        App_Baro_Service();
+        assert(App_Baro_GetSnapshot(&sample) == (window != 1));
+        assert(sample.pressure_pa == 100000 && fabsf(sample.alt_m + 50.0f) < 0.2f);
+    }
+    puts("PASS: repeated invalid pressure reloads coefficients across standby and preserves the altitude anchor.");
     assert(app_baro_calibrate_altitude(500, 0) == 0);
     baro_request_on_unlock = 1;
     App_Baro_Service();
