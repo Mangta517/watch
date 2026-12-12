@@ -101,6 +101,26 @@ python -X utf8 tests/battery_log/run.py
 
 ## 更新记录
 
+### 2026-12-12 · [f661a25](https://github.com/Mangta517/watch/commit/f661a259dbc149bc041149151e1b172484df36a2) · 表盘读数、运动状态与心率趋势刷新
+
+- **表盘与交互**　`application/app_ui.c` 的 `watch_page()` 原先最后创建三针，经过数字时间时会穿过文字。现在先创建指针，再绘制圆角时间卡和双环，保留指针长度及局部刷新。实时和历史心率按颜色区分，测量时心形渐变。菜单改用 14 号字，Motion 更名为 Compass。
+- **页面状态**　心率自动周期移入首屏，天气去掉重复温度，电量百分比优先显示。运动模式下设置页显示 `OFF / SPORT` 并保留蓝牙策略。手机仅同步时分秒，日常表盘保留 `LSE`。详见[页面与交互](docs/watch-ui.md#页面与交互)。
+- **刷新逻辑**　`application/ui_widgets.c` 的 `ui_trend_update()` 原来每秒向空图写入缺测值。现在先推进采样时间，窗口中仍有有效点时继续补缺测空位，完全空白后跳过写入。心率纵轴在建图时固定为 0～200，海拔仍按历史窗口调整。
+
+  ~~~diff
+   trend->sample_tick += slots * trend->sample_period_ms;
+  +if (value != LV_CHART_POINT_NONE)
+  +{
+  +    trend->remaining = UI_TREND_POINTS;
+  +}
+  +else if (trend->remaining == 0)
+  +{
+  +    return;
+  +}
+  ~~~
+
+- **验证**　从独立源码副本运行 `python tests/ui/run.py`，调试和静默配置均通过。空图连续缺测 2.1 秒无像素传输。12 行和 28 行缓冲下，三针 60 次更新各传输 503175 像素，最大单次 9245 像素，局部刷新与整屏重绘逐像素一致。Keil 普通和 OTA APP 全量构建均为 0 错误、0 警告。未烧录，实板触摸、帧率和功耗待测。
+
 ### 2026-12-08 · [0d112f9](https://github.com/Mangta517/watch/commit/0d112f9213d16ef5a1a35c03fba8e609fc2d568f) · 心率离腕防误报、气压系数恢复与趋势图空槽补齐
 
 - **问题**　离腕在近暗、近满量程、强背景弱纹波或随机光噪声下容易误报 BPM；MCU 热复位时若 EM7028 初始化报错，芯片可能仍在采样且未阻止 STOP；SPL006 原始读成功但补偿超量程时不会累计离线或重读出厂系数；进入 SPORT 停采气压时未取消等待配对的海拔校准请求；心率停测或熄屏暂停后趋势图未按实际经过时间补齐空槽。
