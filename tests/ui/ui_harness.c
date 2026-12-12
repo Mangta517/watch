@@ -1894,7 +1894,7 @@ static void battery_page_tests(void)
     assert(s_battery_plot.low_mv == 3613);
     assert(strcmp(lv_label_get_text(s_view.battery_detail.voltage), "4.00") == 0);
     assert(strcmp(lv_label_get_text(s_view.battery_detail.millivolts), "4002 mV") == 0);
-    assert(strcmp(lv_label_get_text(s_view.battery_detail.percent), "~35%") == 0);
+    assert(strcmp(lv_label_get_text(s_view.battery_detail.percent), "35") == 0);
     assert(strcmp(lv_label_get_text(s_view.battery_detail.curve_value), "CURVE 91%") == 0);
     assert(strcmp(lv_label_get_text(s_view.battery_detail.status), "NORMAL") == 0);
     plot_card = lv_obj_get_parent(s_view.battery_detail.plot);
@@ -1991,7 +1991,7 @@ static void battery_page_tests(void)
     host_battery = (app_battery_struct){.voltage_mv = 4050, .valid = 1, .percent = 100};
     refresh_data();
     assert(strcmp(lv_label_get_text(s_view.battery_detail.voltage), "4.05") == 0);
-    assert(strcmp(lv_label_get_text(s_view.battery_detail.percent), "~100%") == 0);
+    assert(strcmp(lv_label_get_text(s_view.battery_detail.percent), "100") == 0);
     assert(strcmp(lv_label_get_text(s_view.battery_detail.curve_value), "CURVE 100%") == 0);
     host_battery.voltage_mv = 4060;
     refresh_data();
@@ -2163,7 +2163,7 @@ int main(int argc, char **argv)
         app_weather_restore(&cached);
         create_page(PAGE_WEATHER, 0, 0);
         refresh_weather();
-        assert(strcmp(lv_label_get_text(s_view.weather.value), "-5.3 C") == 0);
+        assert(strcmp(lv_label_get_text(s_view.weather.value), "-5.3") == 0);
         assert(strstr(lv_label_get_text(s_view.weather.label), "CACHED / UPDATE VIA BLE") != NULL);
         assert(strstr(lv_label_get_text(s_view.weather.label), "min ago") == NULL);
         assert(lv_color_to32(lv_obj_get_style_text_color(s_view.weather.condition, 0)) == lv_color_to32(lv_color_hex(UI_MUTED)));
@@ -2198,6 +2198,14 @@ int main(int argc, char **argv)
         touch_idle_tests();
         reset_report_tests();
         bluetooth_arrival_time_tests();
+        create_page(PAGE_BLUETOOTH, 0, 0);
+        advance_active(250);
+        {
+            lv_obj_t *button = lv_obj_get_child(s_body, 4);
+            assert(lv_obj_has_state(button, LV_STATE_DISABLED));
+            assert(lv_obj_get_style_text_color(lv_obj_get_child(button, 0), 0).full == lv_color_hex(UI_MUTED).full);
+        }
+        screenshot("bluetooth_quiet");
         puts("PASS: performance UI emits no debug TX; magnetic calibration, incoming clock sync and UI still work.");
         return 0;
     }
@@ -2219,7 +2227,7 @@ int main(int argc, char **argv)
     host_wake = GPIO_PIN_RESET;
     assert_footer_dots(2);
     {
-        lv_obj_t *dial = lv_obj_get_parent(s_view.watch.time);
+        lv_obj_t *dial = lv_obj_get_parent(lv_obj_get_parent(s_view.watch.time));
         unsigned index, hours = 0;
         for (index = 0; index < lv_obj_get_child_cnt(dial); ++index)
         {
@@ -2404,15 +2412,21 @@ int main(int argc, char **argv)
         lv_area_t area;
         assert(s_view.heart.card != NULL && strcmp(lv_label_get_text(s_view.heart.value), "--") == 0);
         unsigned changes = host_heart_interval_changes;
+        uint32_t pixels = host_flush_pixels;
+        uint32_t tick = s_view.heart.trend.sample_tick;
+        assert(lv_obj_is_visible(s_view.heart.waiting));
+        advance_active(2100);
+        assert(s_view.heart.trend.sample_tick - tick >= 2000);
+        assert(host_flush_pixels == pixels);
         assert(host_heart_auto_interval == APP_HEART_AUTO_INTERVAL_10MIN);
-        assert(strcmp(lv_label_get_text(s_view.heart.auto_labels[0]), "10 MIN") == 0);
-        assert(strcmp(lv_label_get_text(s_view.heart.auto_labels[1]), "1 MIN") == 0);
+        assert(strcmp(lv_label_get_text(s_view.heart.auto_labels[0]), "AUTO 10 MIN") == 0);
+        assert(strcmp(lv_label_get_text(s_view.heart.auto_labels[1]), "AUTO 1 MIN") == 0);
         lv_obj_scroll_to_view(s_view.heart.auto_buttons[0], LV_ANIM_OFF);
         advance(30);
         assert_in_body(s_view.heart.auto_buttons[0]);
         assert_in_body(s_view.heart.auto_buttons[1]);
         assert(lv_obj_get_x(s_view.heart.auto_buttons[0]) == 0 && lv_obj_get_x(s_view.heart.auto_buttons[1]) == 110);
-        assert(lv_obj_get_y(s_view.heart.auto_buttons[0]) == 226 && lv_obj_get_y(s_view.heart.details) == 266);
+        assert(lv_obj_get_y(s_view.heart.auto_buttons[0]) == 64 && lv_obj_get_y(s_view.heart.details) == 226);
         assert(lv_obj_get_width(s_view.heart.auto_buttons[0]) == 102 && lv_obj_get_height(s_view.heart.auto_buttons[0]) == 32);
         assert(lv_obj_get_style_bg_color(s_view.heart.auto_buttons[0], LV_PART_MAIN).full == lv_color_hex(UI_BLUE).full);
         assert(lv_obj_get_style_text_color(s_view.heart.auto_labels[0], LV_PART_MAIN).full == lv_color_hex(UI_BG).full);
@@ -2519,6 +2533,8 @@ int main(int argc, char **argv)
         assert_in_body(s_view.heart.card);
         assert_in_body(lv_obj_get_parent(s_view.heart.trend.chart));
         assert_in_body(lv_obj_get_parent(s_view.heart.details_title));
+        advance_active(1000);
+        assert(!lv_obj_is_visible(s_view.heart.waiting));
         screenshot("heart");
         tap_object(lv_obj_get_parent(s_view.heart.details_title));
         assert(!lv_obj_has_flag(s_view.heart.details, LV_OBJ_FLAG_HIDDEN));
@@ -2581,6 +2597,9 @@ int main(int argc, char **argv)
         assert(strcmp(lv_label_get_text(s_view.heart.value), "--") == 0);
         assert(strstr(lv_label_get_text(s_view.heart.status), "TRACKING") != NULL);
         screenshot("heart_no_signal");
+        assert(!lv_obj_is_visible(s_view.heart.waiting));
+        advance_active(UI_TREND_POINTS * UI_TREND_SAMPLE_MS);
+        assert(lv_obj_is_visible(s_view.heart.waiting));
         /* 直接提交点击事件，验证展开在下一次定时刷新之前就更新详情。 */
         lv_event_send(lv_obj_get_parent(s_view.heart.details_title), LV_EVENT_CLICKED, NULL);
         assert(strstr(lv_label_get_text(s_view.heart.status), "NO SIGNAL") != NULL);
@@ -2752,6 +2771,11 @@ int main(int argc, char **argv)
         assert(strcmp(lv_label_get_text(s_view.sport.label), "STOP SPORT") == 0);
         assert(strcmp(lv_label_get_text(s_view.sport.status), "ACTIVE") == 0);
         screenshot("sport_mode");
+        key_back();
+        open_feature(PAGE_DISPLAY);
+        assert(strcmp(lv_label_get_text(s_view.display.ble_status), "OFF / SPORT") == 0);
+        assert(lv_obj_has_state(s_view.display.ble_power_button, LV_STATE_DISABLED));
+        screenshot("display_sport");
         key_back();
         open_feature(PAGE_HEART);
         advance(120);
@@ -2977,11 +3001,11 @@ int main(int argc, char **argv)
     key_back();
     open_feature(PAGE_AHT21);
     lv_obj_scroll_to_y(s_body, 0, LV_ANIM_OFF);
-    advance(120);
+    advance(520);
     assert(s_view.climate.card != NULL && strcmp(lv_label_get_text(s_view.climate.status), "WAITING") == 0);
     assert(strcmp(lv_label_get_text(s_view.climate.humidity), "--") == 0);
     host_aht21.measuring = 1;
-    advance(120);
+    advance(520);
     assert(strcmp(lv_label_get_text(s_view.climate.status), "MEASURING") == 0);
     screenshot("aht21_measuring");
     host_aht21.measuring = 0;
@@ -2989,7 +3013,7 @@ int main(int argc, char **argv)
     host_aht21.sample.humidity_rh = 50.0f;
     host_aht21.sample.temperature_c = 25.0f;
     host_aht21.sample_count = 12;
-    advance(120);
+    advance(520);
     assert(strcmp(lv_label_get_text(s_view.climate.humidity), "50.0") == 0);
     assert(s_view.climate.humidity_ring != NULL && lv_bar_get_value(s_view.climate.humidity_ring) == 50);
     assert(strcmp(lv_label_get_text(s_view.climate.temperature), "25.0") == 0);
@@ -3016,30 +3040,30 @@ int main(int argc, char **argv)
     }
     screenshot("aht21");
     host_aht21.sample.temperature_c = -25.0f;
-    advance(120);
+    advance(520);
     assert(strcmp(lv_label_get_text(s_view.climate.temperature), "-25.0") == 0);
     host_aht21.valid = 0;
     host_aht21.result = AHT21_CRC_ERROR;
-    advance(120);
+    advance(520);
     assert(strcmp(lv_label_get_text(s_view.climate.humidity), "--") == 0);
     assert(lv_bar_get_value(s_view.climate.humidity_ring) == 0);
     assert(strcmp(lv_label_get_text(s_view.climate.temperature), "--") == 0);
     assert(strcmp(lv_label_get_text(s_view.climate.status), "CRC ERROR") == 0);
     screenshot("aht21_crc_error");
     host_aht21.result = AHT21_I2C_ERROR;
-    advance(120);
+    advance(520);
     assert(strcmp(lv_label_get_text(s_view.climate.status), "I2C ERROR") == 0);
     screenshot("aht21_unavailable");
     host_aht21.result = AHT21_CALIBRATION_ERROR;
-    advance(120);
+    advance(520);
     assert(strcmp(lv_label_get_text(s_view.climate.status), "NOT CALIBRATED") == 0);
     host_aht21.result = AHT21_TIMEOUT;
-    advance(120);
+    advance(520);
     assert(strcmp(lv_label_get_text(s_view.climate.status), "CONVERSION TIMEOUT") == 0);
     host_aht21.result = AHT21_OK;
     host_aht21.valid = 1;
     host_aht21.sample.temperature_c = 25.0f;
-    advance(120);
+    advance(520);
     assert(strcmp(lv_label_get_text(s_view.climate.status), "ONLINE / CRC OK") == 0);
     key_back();
     open_feature(PAGE_ENVIRONMENT);
@@ -3341,8 +3365,8 @@ int main(int argc, char **argv)
     drag(180, 140, -120, 0);
     assert(s_page == PAGE_SETTINGS);
     open_feature(PAGE_WEATHER);
-    assert(strstr(lv_label_get_text(s_view.weather.label), "26.3C / RH 80%") != NULL);
-    assert(strcmp(lv_label_get_text(s_view.weather.value), "26.3 C") == 0);
+    assert(strstr(lv_label_get_text(s_view.weather.label), "Humidity 80%") != NULL);
+    assert(strcmp(lv_label_get_text(s_view.weather.value), "26.3") == 0);
     assert(strcmp(lv_label_get_text(s_view.weather.condition), "OVERCAST") == 0);
     {
         static const struct
@@ -3369,9 +3393,9 @@ int main(int argc, char **argv)
             lv_coord_t x, y;
             char preview_name[32];
             host_bluetooth_feed((const uint8_t *)cases[index].frame, (uint16_t)strlen(cases[index].frame));
-            advance(120);
+            advance(520);
             assert(strcmp(lv_label_get_text(s_view.weather.condition), cases[index].description) == 0);
-            assert(strcmp(lv_label_get_text(s_view.weather.value), "26.3 C") == 0);
+            assert(strcmp(lv_label_get_text(s_view.weather.value), "26.3") == 0);
             lv_obj_get_coords(s_view.weather.condition, &condition_area);
             lv_obj_get_coords(lv_obj_get_parent(s_view.weather.condition), &card_area);
             lv_obj_get_coords(s_body, &body_area);
@@ -3402,9 +3426,9 @@ int main(int argc, char **argv)
         assert(icon_hashes[7] != icon_hashes[8]);
     }
     host_bluetooth_feed((const uint8_t *)"WEATHER,2,263,80\n", sizeof("WEATHER,2,263,80\n") - 1);
-    advance(120);
+    advance(520);
     host_bluetooth_feed((const uint8_t *)"WEATHER,100,263,80\n", sizeof("WEATHER,100,263,80\n") - 1);
-    advance(120);
+    advance(520);
     assert(strcmp(lv_label_get_text(s_view.weather.condition), "PARTLY CLOUDY") == 0);
     assert(s_view.weather.icon_code == 2);
     host_bluetooth_feed((const uint8_t *)"BARO,REF,102", sizeof("BARO,REF,102") - 1);
@@ -3431,14 +3455,17 @@ int main(int argc, char **argv)
     assert(strcmp(lv_label_get_text(s_view.weather.condition), "PARTLY CLOUDY") == 0);
     puts("PASS: phone pressure reference handles fragmented/idle frames and rejects malformed values without changing weather.");
     assert_static_refresh();
+    assert(lv_obj_get_scroll_bottom(s_body) <= 0);
+    assert(strstr(lv_label_get_text(s_view.weather.label), "UPDATE VIA BLE") == NULL);
     screenshot("phone_weather");
     host_tick += 3600000;
     lv_disp_trig_activity(NULL); /* 仅推进天气数据年龄，保持页面处于使用状态。 */
-    advance(120);
+    advance(520);
     assert(!host_baro_temperature_valid && host_sea_level_pa == 101500);
+    assert(strstr(lv_label_get_text(s_view.weather.label), "UPDATE VIA BLE") != NULL);
     assert(lv_color_to32(lv_obj_get_style_text_color(s_view.weather.condition, 0)) == lv_color_to32(lv_color_hex(UI_MUTED)));
     host_bluetooth_feed((const uint8_t *)"WEATHER,0,263,80\n", sizeof("WEATHER,0,263,80\n") - 1);
-    advance(120);
+    advance(520);
     assert(strcmp(lv_label_get_text(s_view.weather.condition), "CLEAR") == 0);
     assert(lv_color_to32(lv_obj_get_style_text_color(s_view.weather.condition, 0)) == lv_color_to32(lv_color_hex(UI_TEXT)));
     key_back();
@@ -3533,15 +3560,33 @@ int main(int argc, char **argv)
     assert(strcmp(clock_text(), "08:36") == 0);
     assert_rtc_seconds(50);
     assert(strcmp(lv_label_get_text(s_view.watch.heart), "72") == 0);
+    assert(lv_obj_get_style_text_color(s_view.watch.heart, 0).full == lv_color_hex(UI_TEXT).full);
     host_heart.state = APP_HEART_OFF;
     host_heart.bpm = 0;
-    advance(120);
+    advance_active(1100);
+    assert(lv_obj_get_style_text_color(s_view.watch.heart, 0).full == lv_color_hex(UI_MUTED).full);
     assert(strcmp(lv_label_get_text(s_view.watch.heart), "72") == 0);
     host_heart.state = APP_HEART_ERROR;
     advance(120);
     assert(strcmp(lv_label_get_text(s_view.watch.heart), "72") == 0);
     assert_static_refresh();
     screenshot("watch");
+    host_heart.enabled = 1;
+    host_heart.state = APP_HEART_MEASURING;
+    advance_active(1100);
+    assert(strcmp(lv_label_get_text(s_view.watch.hint), "MEASURING") == 0);
+    {
+        lv_color_t before = lv_obj_get_style_text_color(s_view.watch.heart_icon, 0);
+        advance(100);
+        assert(lv_obj_get_style_text_color(s_view.watch.heart_icon, 0).full != before.full);
+    }
+    screenshot("watch_measuring");
+    host_heart.enabled = 0;
+    host_heart.state = APP_HEART_OFF;
+    host_heart.last_bpm = 0;
+    advance_active(1100);
+    assert(strcmp(lv_label_get_text(s_view.watch.heart), "--") == 0);
+    assert_static_refresh();
     bluetooth_rx_error_tests();
     touch_bridge_tests();
     touch_idle_tests();

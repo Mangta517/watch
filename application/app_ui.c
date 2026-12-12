@@ -49,6 +49,7 @@
 
 #define UI_POLL_MS           10
 #define UI_REFRESH_MS        100
+#define UI_SLOW_REFRESH_MS   500
 #define UI_ANIM_MS           160
 #define UI_KEY_MS            30
 #define UI_TOUCH_IDLE_MS     10000
@@ -106,7 +107,7 @@ typedef struct
 typedef struct
 {
     lv_obj_t *screen, *body, *battery, *battery_bar;
-    lv_obj_t *time, *hint, *heart, *temperature, *steps, *steps_ring, *humidity_ring;
+    lv_obj_t *time, *hint, *heart, *heart_icon, *temperature, *steps, *steps_ring, *humidity_ring;
     lv_obj_t *hour_hand, *minute_hand, *second_hand;
 } ui_main_page_struct;
 
@@ -138,12 +139,19 @@ typedef struct
         lv_obj_t *condition;
         lv_obj_t *icon;
         uint8_t icon_code;
+        uint8_t cached;
+        uint8_t fresh;
+        uint8_t humidity;
+        int16_t temperature_x10;
+        uint32_t minutes;
     } weather;
     struct
     {
         lv_obj_t *time;
         lv_obj_t *hint;
         lv_obj_t *heart;
+        lv_obj_t *heart_icon;
+        uint8_t measuring;
         lv_obj_t *temperature;
         lv_obj_t *steps;
         lv_obj_t *steps_ring;
@@ -191,6 +199,7 @@ typedef struct
         lv_obj_t *summary;
         lv_obj_t *details;
         lv_obj_t *details_title;
+        lv_obj_t *waiting;
         lv_obj_t *button;
         lv_obj_t *auto_buttons[2];
         lv_obj_t *auto_labels[2];
@@ -430,11 +439,7 @@ static void heart_icon_draw_cb(lv_event_t *event)
     lv_obj_get_coords(lv_event_get_target(event), &area);
     /* 把图像参数初始化为LVGL默认值。 */
     lv_draw_img_dsc_init(&image);
-    /* 默认用珊瑚红突出生命体征，可通过user_data指定其他强调色。 */
-    {
-        uint32_t tint = (uint32_t)(uintptr_t)lv_event_get_user_data(event);
-        image.recolor = lv_color_hex(tint != 0U ? tint : UI_ROSE);
-    }
+    image.recolor = lv_obj_get_style_text_color(lv_event_get_target(event), LV_PART_MAIN);
     /* 重着色不透明度完全覆盖。 */
     image.recolor_opa = LV_OPA_COVER;
     /* 在当前上下文把20x20心形画到控件区域。 */
@@ -450,7 +455,8 @@ static lv_obj_t *heart_icon(lv_obj_t *parent, int x, int y)
     /* 画布本身不接收点击，点击交给外层入口。 */
     lv_obj_clear_flag(obj, LV_OBJ_FLAG_CLICKABLE);
     /* 在LV_EVENT_DRAW_MAIN阶段调用heart_icon_draw_cb画心形。 */
-    lv_obj_add_event_cb(obj, heart_icon_draw_cb, LV_EVENT_DRAW_MAIN, (void *)(uintptr_t)UI_ROSE);
+    ui_set_text_color(obj, UI_ROSE);
+    lv_obj_add_event_cb(obj, heart_icon_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
     /* 返回画布对象。 */
     return obj;
 }
@@ -693,7 +699,7 @@ static void card(const char *icon, const char *title, int index, uint32_t accent
                                            0x362D1D, 0x142D43, 0x35271F, 0x14332C, 0x14332C};
     lv_obj_t *obj = ui_card(s_body, (index % 2) * 110, 2 + (index / 2) * 70, 102, 64, UI_CARD_SOFT, 0, 14);
     lv_obj_t *badge = ui_card(obj, 35, 7, 32, 32, badge_colors[index], 0, 11);
-    lv_obj_t *caption = ui_label(obj, title, 0, 44, &lv_font_montserrat_10, UI_TEXT);
+    lv_obj_t *caption = ui_label(obj, title, 0, 41, &lv_font_montserrat_14, UI_TEXT);
     lv_obj_clear_flag(badge, LV_OBJ_FLAG_CLICKABLE);
     switch (*destination)
     {
@@ -967,13 +973,19 @@ static void watch_page(void)
         lv_obj_set_style_text_align(number, LV_TEXT_ALIGN_CENTER, 0);
     }
 
+    /* 在读数下层绘制三针，仍只刷新新旧线段覆盖的区域。 */
+    s_view.watch.hour_hand = clock_hand(dial, s_hour_points, 5, UI_TEXT);
+    s_view.watch.minute_hand = clock_hand(dial, s_minute_points, 3, UI_ORANGE);
+    s_view.watch.second_hand = clock_hand(dial, s_second_points, 2, UI_RED);
+
     entry = ui_card(dial, 36, 39, 82, 24, UI_CARD_SOFT, 0, LV_RADIUS_CIRCLE);
-    heart_icon(entry, 2, 2);
+    s_view.watch.heart_icon = heart_icon(entry, 2, 2);
     s_view.watch.heart = ui_label(entry, "--", 22, 4, &lv_font_montserrat_14, UI_TEXT);
     lv_obj_set_width(s_view.watch.heart, 26);
     lv_obj_set_style_text_align(s_view.watch.heart, LV_TEXT_ALIGN_RIGHT, 0);
     ui_label(entry, "BPM", 51, 8, &lv_font_montserrat_10, UI_MUTED);
     make_entry(entry, &heart);
+    lv_obj_set_ext_click_area(entry, 6);
 
     entry = ui_card(dial, 148, 39, 64, 24, UI_CARD_SOFT, 0, LV_RADIUS_CIRCLE);
     create_battery_ring(entry, 2, 3, 18, 3);
@@ -983,16 +995,21 @@ static void watch_page(void)
     make_entry(entry, &battery);
     lv_obj_set_ext_click_area(entry, 6);
 
-    s_view.watch.time = ui_label(dial, "--:--", WATCH_DIAL_CENTER_X - 38, 66, &lv_font_montserrat_20, UI_TEXT);
+    entry = ui_card(dial, WATCH_DIAL_CENTER_X - 42, 65, 84, 42, UI_CARD_SOFT, 0, 12);
+    lv_obj_clear_flag(entry, LV_OBJ_FLAG_CLICKABLE);
+    s_view.watch.time = ui_label(entry, "--:--", 4, 1, &lv_font_montserrat_20, UI_TEXT);
     lv_obj_set_width(s_view.watch.time, 76);
     lv_obj_set_style_text_align(s_view.watch.time, LV_TEXT_ALIGN_CENTER, 0);
-    s_view.watch.hint = ui_label(dial, "SET VIA BLE", 50, 92, &lv_font_montserrat_10, UI_MUTED);
-    lv_obj_set_width(s_view.watch.hint, 140);
+    s_view.watch.hint = ui_label(entry, "SET VIA BLE", 2, 26, &lv_font_montserrat_10, UI_MUTED);
+    lv_obj_set_width(s_view.watch.hint, 80);
     lv_obj_set_style_text_align(s_view.watch.hint, LV_TEXT_ALIGN_CENTER, 0);
 
     /* 两环中心为(70,190)/(170,190)，中央竖向通道及6点数字留白。 */
     s_view.watch.steps_ring = ui_create_ring_gauge(dial, 36, UI_TRACK_GREEN, UI_BATTERY_GREEN, 4);
     lv_obj_set_pos(s_view.watch.steps_ring, 52, 172);
+    lv_obj_set_style_bg_color(s_view.watch.steps_ring, lv_color_hex(UI_BG), 0);
+    lv_obj_set_style_bg_opa(s_view.watch.steps_ring, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_view.watch.steps_ring, LV_RADIUS_CIRCLE, 0);
     vector_icon(s_view.watch.steps_ring, 8, 8, UI_ICON_STEPS);
     s_view.watch.steps = ui_label(dial, "0", 30, 214, &lv_font_montserrat_14, UI_TEXT);
     lv_obj_set_width(s_view.watch.steps, 80);
@@ -1006,18 +1023,17 @@ static void watch_page(void)
     lv_obj_set_style_radius(entry, 0, 0);
     s_view.watch.humidity_ring = ui_create_ring_gauge(entry, 36, UI_TRACK_BLUE, UI_CYAN, 4);
     lv_obj_set_pos(s_view.watch.humidity_ring, 16, 4);
+    lv_obj_set_style_bg_color(s_view.watch.humidity_ring, lv_color_hex(UI_BG), 0);
+    lv_obj_set_style_bg_opa(s_view.watch.humidity_ring, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_view.watch.humidity_ring, LV_RADIUS_CIRCLE, 0);
     vector_icon(s_view.watch.humidity_ring, 8, 8, UI_ICON_DROP);
     s_view.watch.temperature = ui_label(entry, "--C\n--%", 0, 46, &lv_font_montserrat_14, UI_TEXT);
     lv_obj_set_width(s_view.watch.temperature, 68);
     lv_obj_set_style_text_align(s_view.watch.temperature, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_line_space(s_view.watch.temperature, 0, 0);
     make_entry(entry, &climate);
-    lv_obj_set_style_bg_opa(entry, LV_OPA_TRANSP, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(entry, LV_OPA_60, LV_STATE_PRESSED);
 
-    /* 指针最后创建，继续使用旧/新线段包围盒局部标脏。 */
-    s_view.watch.hour_hand = clock_hand(dial, s_hour_points, 5, UI_TEXT);
-    s_view.watch.minute_hand = clock_hand(dial, s_minute_points, 3, UI_ORANGE);
-    s_view.watch.second_hand = clock_hand(dial, s_second_points, 2, UI_RED);
     hub = ui_panel(dial, WATCH_DIAL_CENTER_X - 4, WATCH_DIAL_CENTER_Y - 4, 8, 8, UI_BLUE);
     lv_obj_set_style_radius(hub, LV_RADIUS_CIRCLE, 0);
     lv_obj_clear_flag(hub, LV_OBJ_FLAG_CLICKABLE);
@@ -1051,6 +1067,17 @@ static void refresh_clock(void)
         return; /* 熄屏不读取RTC、不更新指针；RTC硬件继续独立走时。 */
     }
     refresh_steps();
+    if (s_view.watch.measuring)
+    {
+        /* 复用亮屏轮询，只改变20像素心形的颜色。 */
+        uint32_t phase = (now / UI_REFRESH_MS) % 16;
+        if (phase > 8)
+        {
+            phase = 16 - phase;
+        }
+        /* 每档分别增加红、绿、蓝分量10、4、4，最大值不跨通道。 */
+        ui_set_text_color(s_view.watch.heart_icon, 0xAF3048 + phase * 0x0A0404);
+    }
     /* 读取当前RTC时间，结果同时用于判断是否已校时。 */
     status = watch_rtc_get_time(&time);
     /* RTC读取成功且已校时，才计算当天秒数并做同秒过滤。 */
@@ -1071,11 +1098,14 @@ static void refresh_clock(void)
     }
     /* 记录本次刷新tick，作为下一次节流的基准。 */
     s_view.watch.refresh_tick = now;
-    /* 先刷新电量显示，与时钟摘要同节拍更新。 */
+    app_heart_get_snapshot(&heart);
+    s_view.watch.measuring = heart.enabled && heart.state == APP_HEART_MEASURING;
+    /* 电量与时钟摘要同节拍更新。 */
     refresh_battery();
     /* RTC读取失败或未校时，进入无时间显示分支。 */
     if (status != HAL_OK || !watch_rtc_is_synced())
     {
+        ui_set_text_color(s_view.watch.hint, UI_MUTED);
         /* 时间位置显示占位"--:--"。 */
         ui_set_label_text(s_view.watch.time, "--:--");
         /* 读取成功但未校时，提示通过蓝牙校时。 */
@@ -1103,8 +1133,20 @@ static void refresh_clock(void)
     }
     else
     {
-        /* 已校时，提示当前LSE时间源。 */
-        ui_set_label_text(s_view.watch.hint, "LSE");
+        const char *hint = "LSE";
+        uint32_t color = UI_MUTED;
+        if (s_sport_mode)
+        {
+            hint = "SPORT";
+            color = UI_GREEN;
+        }
+        else if (s_view.watch.measuring)
+        {
+            hint = "MEASURING";
+            color = UI_ORANGE;
+        }
+        ui_set_label_text(s_view.watch.hint, hint);
+        ui_set_text_color(s_view.watch.hint, color);
         /* 指针此前被隐藏时，把三根指针重新显示出来。 */
         if (lv_obj_has_flag(s_view.watch.hour_hand, LV_OBJ_FLAG_HIDDEN))
         {
@@ -1132,18 +1174,27 @@ static void refresh_clock(void)
             set_clock_hand(s_view.watch.second_hand, s_second_points, time.seconds * 6.0f, WATCH_SECOND_RADIUS);
         }
     }
-    /* 取心率模块最新快照。 */
-    app_heart_get_snapshot(&heart);
-    /* 最近有效BPM非0时显示数值。 */
-    if (heart.last_bpm != 0)
+    if (heart.state == APP_HEART_VALID && heart.bpm != 0)
     {
-        /* 心率数值格式化为无符号十进制。 */
-        ui_set_label_text_fmt(s_view.watch.heart, "%u", (unsigned)heart.last_bpm);
+        ui_set_text_color(s_view.watch.heart_icon, UI_ROSE);
+        ui_set_text_color(s_view.watch.heart, UI_TEXT);
+        ui_set_label_text_fmt(s_view.watch.heart, "%u", (unsigned)heart.bpm);
     }
     else
     {
-        /* 没有有效心率时显示"--"。 */
-        ui_set_label_text(s_view.watch.heart, "--");
+        if (!s_view.watch.measuring)
+        {
+            ui_set_text_color(s_view.watch.heart_icon, 0x973449);
+        }
+        ui_set_text_color(s_view.watch.heart, UI_MUTED);
+        if (heart.last_bpm != 0)
+        {
+            ui_set_label_text_fmt(s_view.watch.heart, "%u", (unsigned)heart.last_bpm);
+        }
+        else
+        {
+            ui_set_label_text(s_view.watch.heart, "--");
+        }
     }
     /* 取AHT21温湿度快照。 */
     app_aht21_get_snapshot(&climate);
@@ -1409,6 +1460,12 @@ static void compass_draw_cb(lv_event_t *event)
     weather_icon_shape(context, &area, 104, 62, 4, 4, UI_BG);
 }
 
+static void enable_button(lv_obj_t *button)
+{
+    lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(button, lv_color_hex(UI_BORDER_STRONG), LV_STATE_PRESSED);
+}
+
 /* 运动模式开关：切换按钮文案/颜色后立即重算蓝牙供电与电源标志；
  * 采样模式由sensor任务下一轮响应，蓝牙供电在本回调调用app_ble_update_power时同步更新。 */
 static void sport_mode_cb(lv_event_t *event)
@@ -1447,7 +1504,7 @@ static void sport_page(void)
 {
     lv_obj_t *card = ui_card(s_body, 0, 0, 212, 124, UI_CARD_SOFT, 0, 16);
     lv_obj_t *notice, *dot, *label;
-    const char *messages[] = {"Heart rate measures for 5-8s every 10s, even with screen off.",
+    const char *messages[] = {"Heart rate measures for 5s every 10s, even with screen off.",
                               "Bluetooth, compass and ambient sensors pause."};
     const uint32_t colors[] = {UI_BATTERY_GREEN, UI_AMBER};
     uint8_t i;
@@ -1459,7 +1516,7 @@ static void sport_page(void)
     s_view.sport.label = ui_label(s_view.sport.button, "START SPORT", 0, 0, &lv_font_montserrat_14, UI_TEXT);
     lv_obj_center(s_view.sport.label);
     lv_obj_clear_flag(s_view.sport.label, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(s_view.sport.button, LV_OBJ_FLAG_CLICKABLE);
+    enable_button(s_view.sport.button);
     if (s_sport_mode != 0)
     {
         ui_set_label_text(s_view.sport.label, "STOP SPORT");
@@ -1697,7 +1754,7 @@ static void imu_page(void)
     s_view.motion.compass_calibration = ui_label(obj, "CALIBRATION  " LV_SYMBOL_RIGHT, 14, 11, &lv_font_montserrat_14, UI_TEXT);
     /* 文字本身不接收点击，点击落到条目底框。 */
     lv_obj_clear_flag(s_view.motion.compass_calibration, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+    enable_button(obj);
     /* 点击条目滚动到下方的磁校准区。 */
     lv_obj_add_event_cb(obj, mag_calibration_open_cb, LV_EVENT_CLICKED, NULL);
     y += 228;
@@ -1711,7 +1768,7 @@ static void imu_page(void)
     s_view.motion.cal_label = ui_label(obj, "CALIBRATE MAG", 14, 16, &lv_font_montserrat_14, UI_TEXT);
     /* 文字不接收点击，底框可点击。 */
     lv_obj_clear_flag(s_view.motion.cal_label, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+    enable_button(obj);
     /* 点击底框提交磁校准开关。 */
     lv_obj_add_event_cb(obj, mag_calibrate_cb, LV_EVENT_CLICKED, NULL);
     /* 校准条下方建校准状态标签，初值CAL NOT RUN。 */
@@ -1829,7 +1886,7 @@ static void baro_page(void)
         lv_obj_set_style_radius(control, 8, 0);
         lv_obj_set_style_pad_top(control, 8, 0);
         lv_obj_set_style_text_align(control, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_add_flag(control, LV_OBJ_FLAG_CLICKABLE);
+        enable_button(control);
         lv_obj_add_event_cb(control, baro_calibration_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
         /* +/- 按钮支持长按连续增减。 */
         if (i < 2)
@@ -1914,7 +1971,7 @@ static void bluetooth_power_cb(lv_event_t *event)
 {
     app_ble_snapshot_struct snapshot;
     (void)event;
-    if (s_transition)
+    if (s_transition || s_sport_mode)
     {
         return;
     }
@@ -1945,12 +2002,14 @@ static void bluetooth_page(void)
     caption = ui_label(button, "SEND TEST", 0, 0, &lv_font_montserrat_10, UI_TEXT);
     lv_obj_center(caption);
     /* 按钮底框可点击，点击触发一次测试发送。 */
-    lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+    enable_button(button);
     lv_obj_add_event_cb(button, bluetooth_send_test_cb, LV_EVENT_CLICKED, NULL);
     /* 调试遥测未编译时把按钮置为禁用态。 */
     if (APP_DEBUG_TELEMETRY == 0)
     {
         lv_obj_add_state(button, LV_STATE_DISABLED);
+        lv_obj_set_style_bg_color(button, lv_color_hex(UI_CARD_SOFT), LV_STATE_DISABLED);
+        ui_set_text_color(caption, UI_MUTED);
     }
     /* 右侧建76x28圆角的CLEAR按钮底框。 */
     button = ui_card(s_body, 136, 62, 76, 28, UI_CARD_ALT, 0, 12);
@@ -1958,7 +2017,7 @@ static void bluetooth_page(void)
     caption = ui_label(button, "CLEAR", 0, 0, &lv_font_montserrat_10, UI_TEXT);
     lv_obj_center(caption);
     /* 按钮可点击，点击清空接收显示历史。 */
-    lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+    enable_button(button);
     lv_obj_add_event_cb(button, bluetooth_clear_cb, LV_EVENT_CLICKED, NULL);
     /* 建圆角212x94日志框，作为可滚动容器保存接收文本。 */
     s_view.bluetooth.log_box = ui_card(s_body, 0, 98, 212, 94, UI_CARD_SOFT, 0, 16);
@@ -2135,55 +2194,53 @@ static void heart_window(void)
 {
     /* DETAILS开关条句柄。 */
     lv_obj_t *toggle;
-    const char *auto_text[2] = {"10 MIN", "1 MIN"};
+    const char *auto_text[2] = {"AUTO 10 MIN", "AUTO 1 MIN"};
     uint8_t i;
-    /* 顶部建圆角212x76心率卡片。 */
-    s_view.heart.card = ui_card(s_body, 0, 0, 212, 76, UI_CARD_SOFT, 0, 16);
-    /* 卡片左上角画心形图标。 */
-    heart_icon(s_view.heart.card, 14, 6);
-    /* 图标右侧写HEART RATE标题，红色。 */
-    ui_label(s_view.heart.card, "HEART RATE", 40, 10, &lv_font_montserrat_10, UI_RED);
-    /* 卡片左下建BPM数值标签，初值"--"，红色大号字。 */
-    s_view.heart.value = ui_label(s_view.heart.card, "--", 14, 25, &lv_font_montserrat_30, UI_RED);
+    s_view.heart.card = ui_card(s_body, 0, 0, 212, 60, UI_CARD_SOFT, 0, 16);
+    s_view.heart.value = ui_label(s_view.heart.card, "--", 14, 2, &lv_font_montserrat_30, UI_RED);
     /* 数值右侧标单位BPM。 */
     s_view.heart.unit = ui_label(s_view.heart.card, "BPM", 0, 0, &lv_font_montserrat_10, UI_MUTED);
     /* 卡片底部建状态摘要标签，初值STANDBY。 */
-    s_view.heart.summary = ui_badge(s_view.heart.card, "STANDBY", 8, 57, UI_MUTED);
+    s_view.heart.summary = ui_badge(s_view.heart.card, "STANDBY", 8, 37, UI_MUTED);
     /* 卡片右侧建START按钮文字，尺寸82x36。 */
-    s_view.heart.button = ui_label(s_view.heart.card, "START", 118, 27, &lv_font_montserrat_14, UI_BLUE);
+    s_view.heart.button = ui_label(s_view.heart.card, "START", 118, 12, &lv_font_montserrat_14, UI_BLUE);
     s_view.heart.start_action = 1;
     lv_obj_set_size(s_view.heart.button, 82, 36);
-    /* 按钮底色蓝色、不透明、圆角12像素，顶部内边距10像素，文字居中。 */
+    /* 胶囊按钮内文字居中。 */
     lv_obj_set_style_bg_color(s_view.heart.button, lv_color_hex(UI_BORDER), 0);
     lv_obj_set_style_bg_opa(s_view.heart.button, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(s_view.heart.button, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_pad_top(s_view.heart.button, 10, 0);
     lv_obj_set_style_text_align(s_view.heart.button, LV_TEXT_ALIGN_CENTER, 0);
     /* 按钮可点击，点击切换手动测量。 */
-    lv_obj_add_flag(s_view.heart.button, LV_OBJ_FLAG_CLICKABLE);
+    enable_button(s_view.heart.button);
     lv_obj_add_event_cb(s_view.heart.button, heart_toggle_cb, LV_EVENT_CLICKED, NULL);
     /* 卡片下方建心率趋势图，每UI_TREND_SAMPLE_MS(1秒)一格。 */
-    ui_trend_create(&s_view.heart.trend, s_body, "HEART RATE TREND / BPM", 84, 98, UI_RED, UI_TREND_SAMPLE_MS);
+    ui_trend_create(&s_view.heart.trend, s_body, "TREND / BPM", 100, 86, UI_RED, UI_TREND_SAMPLE_MS);
+    ui_set_label_text(s_view.heart.trend.scale, "200");
+    ui_set_label_text(s_view.heart.trend.scale_low, "0");
+    s_view.heart.waiting = ui_label(s_view.heart.trend.chart, "WAITING FOR DATA", 0, 0, &lv_font_montserrat_10, UI_MUTED);
+    lv_obj_center(s_view.heart.waiting);
     /* 趋势图下方建圆角212x28的DETAILS开关条。 */
     toggle = ui_card(s_body, 0, 190, 212, 28, UI_CARD_ALT, 0, 12);
     /* 条内写DETAILS文字加向右箭头。 */
     s_view.heart.details_title = ui_label(toggle, "DETAILS  " LV_SYMBOL_RIGHT, 14, 8, &lv_font_montserrat_10, UI_TEXT);
     /* 文字不接收点击，点击落到开关条底框。 */
     lv_obj_clear_flag(s_view.heart.details_title, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(toggle, LV_OBJ_FLAG_CLICKABLE);
+    enable_button(toggle);
     lv_obj_add_event_cb(toggle, heart_details_cb, LV_EVENT_CLICKED, NULL);
     /* 两个互斥周期按钮，选中态由refresh_heart按当前周期更新。 */
     for (i = 0; i < 2; ++i)
     {
-        s_view.heart.auto_buttons[i] = ui_card(s_body, i * 110, 226, 102, 32, UI_CARD_ALT, 0, 12);
+        s_view.heart.auto_buttons[i] = ui_card(s_body, i * 110, 64, 102, 32, UI_CARD_ALT, 0, 12);
         s_view.heart.auto_labels[i] = ui_label(s_view.heart.auto_buttons[i], auto_text[i], 0, 0, &lv_font_montserrat_10, UI_MUTED);
         lv_obj_center(s_view.heart.auto_labels[i]);
         lv_obj_clear_flag(s_view.heart.auto_labels[i], LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_flag(s_view.heart.auto_buttons[i], LV_OBJ_FLAG_CLICKABLE);
+        enable_button(s_view.heart.auto_buttons[i]);
         lv_obj_add_event_cb(s_view.heart.auto_buttons[i], heart_auto_interval_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
     }
     /* 最下方建圆角212x76详情卡，默认隐藏。 */
-    s_view.heart.details = ui_card(s_body, 0, 266, 212, 76, UI_CARD_SOFT, 0, 16);
+    s_view.heart.details = ui_card(s_body, 0, 226, 212, 76, UI_CARD_SOFT, 0, 16);
     /* 详情卡内建状态标签，初值STANDBY，宽184像素。 */
     s_view.heart.status = ui_label(s_view.heart.details, "STANDBY", 14, 12, &lv_font_montserrat_10, UI_MUTED);
     lv_obj_set_width(s_view.heart.status, 184);
@@ -2276,6 +2333,14 @@ static void refresh_heart(void)
         /* 停测和无有效值的秒都留空，最右柱始终对应当前时间。 */
         ui_trend_update(&s_view.heart.trend, LV_CHART_POINT_NONE, 0);
     }
+    if (s_view.heart.trend.remaining && !lv_obj_has_flag(s_view.heart.waiting, LV_OBJ_FLAG_HIDDEN))
+    {
+        lv_obj_add_flag(s_view.heart.waiting, LV_OBJ_FLAG_HIDDEN);
+    }
+    else if (!s_view.heart.trend.remaining && lv_obj_has_flag(s_view.heart.waiting, LV_OBJ_FLAG_HIDDEN))
+    {
+        lv_obj_clear_flag(s_view.heart.waiting, LV_OBJ_FLAG_HIDDEN);
+    }
     /* 状态有效时显示BPM数值，摘要行写TRACKING。 */
     if (heart.state == APP_HEART_VALID)
     {
@@ -2306,7 +2371,7 @@ static void refresh_heart(void)
         }
     }
     lv_obj_update_layout(s_view.heart.value);
-    lv_obj_set_pos(s_view.heart.unit, lv_obj_get_x(s_view.heart.value) + lv_obj_get_width(s_view.heart.value) + 4, 42);
+    lv_obj_set_pos(s_view.heart.unit, lv_obj_get_x(s_view.heart.value) + lv_obj_get_width(s_view.heart.value) + 4, 19);
     /* 把摘要文本写到卡片底部。 */
     ui_set_label_text(s_view.heart.summary, status);
     /* 有效为绿色，故障为红色，测量中/无信号为橙色，其余灰色。 */
@@ -2383,7 +2448,22 @@ static void refresh_display(void)
         return;
     }
     app_ble_get_snapshot(&snapshot);
-    /* 状态胶囊显示当前策略，按钮文案显示点击后将切换的策略。 */
+    if (s_sport_mode)
+    {
+        ui_set_label_text(s_view.display.ble_status, "OFF / SPORT");
+        ui_set_text_color(s_view.display.ble_status, UI_ORANGE);
+        if (snapshot.eco)
+        {
+            ui_set_label_text(s_view.display.ble_power_label, "SAVED: ECO");
+        }
+        else
+        {
+            ui_set_label_text(s_view.display.ble_power_label, "SAVED: KEEP ON");
+        }
+        lv_obj_add_state(s_view.display.ble_power_button, LV_STATE_DISABLED);
+        return;
+    }
+    lv_obj_clear_state(s_view.display.ble_power_button, LV_STATE_DISABLED);
     if (snapshot.eco != 0)
     {
         lv_obj_clear_state(s_view.display.ble_power_button, LV_STATE_CHECKED);
@@ -2461,8 +2541,8 @@ static void display_page(void)
     /* 下半区建蓝牙供电策略卡片，完整落在首屏218px内容区内。 */
     obj = ui_card(s_body, 0, 106, 212, 108, UI_CARD_SOFT, 0, 16);
     ui_label(obj, "BLUETOOTH", 14, 10, &lv_font_montserrat_10, UI_BLUE);
-    s_view.display.ble_status = ui_badge(obj, "ECO", 132, 4, UI_MUTED);
-    lv_obj_set_width(s_view.display.ble_status, 68);
+    s_view.display.ble_status = ui_badge(obj, "ECO", 108, 4, UI_MUTED);
+    lv_obj_set_width(s_view.display.ble_status, 92);
     lv_obj_set_style_text_align(s_view.display.ble_status, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
     button = ui_card(obj, 10, 28, 192, 36, UI_BORDER, UI_BORDER_STRONG, LV_RADIUS_CIRCLE);
     s_view.display.ble_power_button = button;
@@ -2475,6 +2555,7 @@ static void display_page(void)
     lv_obj_clear_flag(s_view.display.ble_power_label, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(button, bluetooth_power_cb, LV_EVENT_CLICKED, NULL);
+    refresh_display();
     ui_label(obj, "ECO disconnects after screen off.", 12, 72, &lv_font_montserrat_10, UI_MUTED);
     ui_label(obj, "Brightness & BLE reset on reboot.", 12, 87, &lv_font_montserrat_10, UI_MUTED);
 }
@@ -2693,17 +2774,17 @@ static void battery_page(void)
     s_battery_plot.low_mv = low;
 
     card = ui_panel(s_body, 0, 0, 212, 74, UI_CARD_SOFT);
-    ui_label(card, "VOLTAGE", 12, 10, &lv_font_montserrat_10, UI_MUTED);
+    ui_label(card, "ESTIMATED", 12, 10, &lv_font_montserrat_10, UI_MUTED);
     pill = ui_card(card, 127, 7, 73, 17, UI_CARD_ALT, 0, LV_RADIUS_CIRCLE);
     s_view.battery_detail.status = ui_label(pill, "WARMING", 0, 2, &lv_font_montserrat_10, UI_AMBER);
     lv_obj_set_width(s_view.battery_detail.status, 73);
     lv_obj_set_style_text_align(s_view.battery_detail.status, LV_TEXT_ALIGN_CENTER, 0);
-    s_view.battery_detail.voltage = ui_label(card, "--", 12, 23, &lv_font_montserrat_30, UI_TEXT);
+    s_view.battery_detail.voltage = ui_label(card, "--", 126, 30, &lv_font_montserrat_20, UI_TEXT);
     s_view.battery_detail.unit = ui_label(card, "V", 0, 0, &lv_font_montserrat_14, UI_MUTED);
-    s_view.battery_detail.millivolts = ui_label(card, "-- mV", 12, 58, &lv_font_montserrat_10, UI_MUTED);
-    s_view.battery_detail.percent = ui_label(card, "--%", 111, 27, &lv_font_montserrat_20, UI_MUTED);
+    ui_label(card, "%", 90, 39, &lv_font_montserrat_20, UI_MUTED);
+    s_view.battery_detail.percent = ui_label(card, "--", 10, 27, &lv_font_montserrat_30, UI_MUTED);
     s_view.battery_detail.curve_value = ui_label(card, "CURVE --%", 111, 58, &lv_font_montserrat_10, UI_MUTED);
-    lv_obj_set_width(s_view.battery_detail.percent, 89);
+    lv_obj_set_width(s_view.battery_detail.percent, 76);
     lv_obj_set_width(s_view.battery_detail.curve_value, 89);
     lv_obj_set_style_text_align(s_view.battery_detail.percent, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_style_text_align(s_view.battery_detail.curve_value, LV_TEXT_ALIGN_RIGHT, 0);
@@ -2752,6 +2833,7 @@ static void battery_page(void)
 
     card = ui_panel(s_body, 0, 230 + keys_height, 212, 60, UI_CARD_ALT);
     ui_label(card, "TELEMETRY", 12, 8, &lv_font_montserrat_10, UI_TEXT);
+    s_view.battery_detail.millivolts = ui_label(card, "-- mV", 128, 8, &lv_font_montserrat_10, UI_MUTED);
     s_view.battery_detail.raw = ui_label(card, "RAW --", 12, 25, &lv_font_montserrat_10, UI_MUTED);
     s_view.battery_detail.log = ui_label(card, "LOG --", 12, 41, &lv_font_montserrat_10, UI_MUTED);
 }
@@ -2763,7 +2845,7 @@ static void settings_page(void)
     static const ui_page_t destinations[] = {PAGE_HEART, PAGE_MOTION, PAGE_ENVIRONMENT, PAGE_AHT21,
                                              PAGE_WEATHER, PAGE_BLUETOOTH, PAGE_DISPLAY, PAGE_SPORT, PAGE_BATTERY};
     /* 卡片显示名称，顺序与destinations一致。 */
-    static const char *const titles[] = {"Heart rate", "Motion", "Barometer", "Climate", "Weather", "Bluetooth", "Settings", "Sport mode", "Battery"};
+    static const char *const titles[] = {"Heart rate", "Compass", "Barometer", "Climate", "Weather", "Bluetooth", "Settings", "Sport mode", "Battery"};
     /* 卡片图标，使用LVGL内置符号字体。 */
     static const char *const icons[] = {"", "", "", "",
                                         "", LV_SYMBOL_BLUETOOTH, LV_SYMBOL_SETTINGS, LV_SYMBOL_PLAY, ""};
@@ -2802,11 +2884,11 @@ static void weather_page(void)
     lv_obj_t *card = lv_obj_get_parent(s_view.weather.value);
     lv_obj_t *strip;
     lv_obj_set_height(card, 174);
-    /* 天气数值右移到(88,48)，宽度110像素，留出左侧图标位置。 */
-    lv_obj_set_pos(s_view.weather.value, 88, 48);
-    lv_obj_set_width(s_view.weather.value, 110);
-    /* 数值改用20号字体。 */
-    lv_obj_set_style_text_font(s_view.weather.value, &lv_font_montserrat_20, 0);
+    /* 30号字库只显示数字，单位单独用14号字。 */
+    lv_obj_set_pos(s_view.weather.value, 80, 41);
+    lv_obj_set_width(s_view.weather.value, 100);
+    lv_obj_set_style_text_align(s_view.weather.value, LV_TEXT_ALIGN_RIGHT, 0);
+    ui_label(card, "C", 185, 55, &lv_font_montserrat_14, UI_BLUE);
     /* 卡片左侧建64x64透明图标容器，背景透明以便自绘天气图标。 */
     s_view.weather.icon = ui_panel(lv_obj_get_parent(s_view.weather.value), 14, 27, 64, 64, UI_CARD_SOFT);
     lv_obj_set_style_bg_opa(s_view.weather.icon, LV_OPA_TRANSP, 0);
@@ -2817,14 +2899,11 @@ static void weather_page(void)
     /* 卡片下方建天气描述标签，初值"--"，宽184像素。 */
     s_view.weather.condition = ui_label(lv_obj_get_parent(s_view.weather.value), "--", 14, 100, &lv_font_montserrat_20, UI_TEXT);
     lv_obj_set_width(s_view.weather.condition, 184);
-    /* 卡片外先写等待手机的提示，收到数据后由refresh_weather改写。 */
+    /* 卡片内先写等待手机的提示，收到数据后由refresh_weather改写。 */
     strip = ui_panel(card, 8, 130, 196, 36, UI_CARD_ALT);
     lv_obj_set_style_radius(strip, 12, 0);
-    s_view.weather.label = ui_label(strip, "WAITING FOR PHONE", 6, 6, &lv_font_montserrat_10, UI_MUTED);
+    s_view.weather.label = ui_label(strip, "WAITING FOR PHONE\nCONNECT VIA BLE", 6, 5, &lv_font_montserrat_10, UI_MUTED);
     lv_obj_set_width(s_view.weather.label, 184);
-    strip = ui_panel(s_body, 0, 188, 212, 50, UI_CARD_ALT);
-    card = ui_label(strip, "Weather comes from your phone. Connect the app to sync.", 12, 10, &lv_font_montserrat_10, UI_MUTED);
-    lv_obj_set_width(card, 188);
 }
 
 static void refresh_motion(void);
@@ -2845,7 +2924,7 @@ static const ui_page_descriptor_struct s_pages[PAGE_COUNT] =
     [PAGE_WATCH] = {"WATCH", watch_page, refresh_clock},
     [PAGE_SETTINGS] = {"APPS", settings_page, NULL},
     [PAGE_BLUETOOTH] = {"BLUETOOTH", bluetooth_page, refresh_bluetooth},
-    [PAGE_DISPLAY] = {"SETTINGS", display_page, refresh_display},
+    [PAGE_DISPLAY] = {"SETTINGS", display_page, NULL},
     [PAGE_HEART] = {"HEART RATE", heart_window, refresh_heart},
     [PAGE_MOTION] = {"COMPASS", imu_page, refresh_motion},
     [PAGE_ENVIRONMENT] = {"BAROMETER", baro_page, refresh_baro},
@@ -2897,6 +2976,7 @@ static void main_page_save(ui_main_page_struct *page)
     page->time = s_view.watch.time;
     page->hint = s_view.watch.hint;
     page->heart = s_view.watch.heart;
+    page->heart_icon = s_view.watch.heart_icon;
     page->temperature = s_view.watch.temperature;
     page->humidity_ring = s_view.watch.humidity_ring;
     page->steps = s_view.watch.steps;
@@ -2920,6 +3000,7 @@ static void main_page_restore(const ui_main_page_struct *page)
     s_view.watch.time = page->time;
     s_view.watch.hint = page->hint;
     s_view.watch.heart = page->heart;
+    s_view.watch.heart_icon = page->heart_icon;
     s_view.watch.temperature = page->temperature;
     s_view.watch.humidity_ring = page->humidity_ring;
     s_view.watch.steps = page->steps;
@@ -3334,13 +3415,30 @@ static void refresh_weather(void)
     }
     /* 取一次一致快照。 */
     app_weather_get_snapshot(&weather);
-    /* 只有快照有效时才更新页面；无效时保留原有内容不动。 */
+
     if (weather.valid)
     {
+        uint8_t fresh = app_weather_is_fresh(lv_tick_get());
+        uint32_t minutes = 0;
         /* 温度绝对值(0.1摄氏度为单位)，用于拆分整数和小数。 */
         int32_t magnitude;
         /* 温度为负时的符号串，非负为空串。 */
         const char *sign;
+        if (!weather.cached)
+        {
+            minutes = lv_tick_elaps(weather.received_ms) / 60000;
+        }
+        if (s_view.weather.icon_code == weather.code && s_view.weather.cached == weather.cached &&
+            s_view.weather.fresh == fresh && s_view.weather.minutes == minutes &&
+            s_view.weather.temperature_x10 == weather.temperature_x10 && s_view.weather.humidity == weather.humidity_rh)
+        {
+            return;
+        }
+        s_view.weather.cached = weather.cached;
+        s_view.weather.fresh = fresh;
+        s_view.weather.minutes = minutes;
+        s_view.weather.temperature_x10 = weather.temperature_x10;
+        s_view.weather.humidity = weather.humidity_rh;
         /* 快照温度是放大10倍的整数，负数先取绝对值再记录负号。 */
         if (weather.temperature_x10 < 0)
         {
@@ -3354,7 +3452,7 @@ static void refresh_weather(void)
             sign = "";
         }
         /* 大号数值显示"x.y C"，整数部分除以10、小数部分模10。 */
-        ui_set_label_text_fmt(s_view.weather.value, "%s%ld.%ld C", sign, (long)(magnitude / 10), (long)(magnitude % 10));
+        ui_set_label_text_fmt(s_view.weather.value, "%s%ld.%ld", sign, (long)(magnitude / 10), (long)(magnitude % 10));
         /* 描述文字由天气代码翻译，例如晴、多云。 */
         ui_set_label_text(s_view.weather.condition, app_weather_description(weather.code));
         /* 天气代码变化时才标记图标区域重绘，避免每轮都重画。 */
@@ -3363,27 +3461,22 @@ static void refresh_weather(void)
             s_view.weather.icon_code = weather.code;
             lv_obj_invalidate(s_view.weather.icon);
         }
-        /* 数据来自缓存时提示需通过蓝牙更新。 */
-        if (weather.cached != 0)
+        if (weather.cached)
         {
-            ui_set_label_text_fmt(s_view.weather.label, "%s%ld.%ldC / RH %u%%\nCACHED / UPDATE VIA BLE", sign,
-                               (long)(magnitude / 10), (long)(magnitude % 10), (unsigned)weather.humidity_rh);
+            ui_set_label_text_fmt(s_view.weather.label, "Humidity %u%%\nCACHED / UPDATE VIA BLE", (unsigned)weather.humidity_rh);
         }
-        else if (app_weather_is_fresh(lv_tick_get()) == 0 && lv_tick_elaps(weather.received_ms) < 3600000)
-        {
-            ui_set_label_text_fmt(s_view.weather.label, "%s%ld.%ldC / RH %u%%\nSTALE / UPDATE VIA BLE", sign,
-                                  (long)(magnitude / 10), (long)(magnitude % 10), (unsigned)weather.humidity_rh);
-        }
-        /* 非缓存时显示相对收到时刻的分钟数。 */
         else
         {
-            /* lv_tick_elaps返回距received_ms的毫秒差，除60000换算成分钟。 */
-            ui_set_label_text_fmt(s_view.weather.label, "%s%ld.%ldC / RH %u%%\n%lu min ago", sign,
-                               (long)(magnitude / 10), (long)(magnitude % 10), (unsigned)weather.humidity_rh,
-                               (unsigned long)(lv_tick_elaps(weather.received_ms) / 60000));
+            const char *suffix = "";
+            if (!fresh)
+            {
+                suffix = " / UPDATE VIA BLE";
+            }
+            ui_set_label_text_fmt(s_view.weather.label, "Humidity %u%%\n%lu min ago%s", (unsigned)weather.humidity_rh,
+                                  (unsigned long)minutes, suffix);
         }
         /* 缓存数据或超过1小时未更新时，文字降为灰色提示不再新鲜。 */
-        if (app_weather_is_fresh(lv_tick_get()) == 0)
+        if (!fresh)
         {
             ui_set_text_color(s_view.weather.label, UI_MUTED);
             ui_set_text_color(s_view.weather.condition, UI_MUTED);
@@ -3509,11 +3602,11 @@ static void refresh_battery_detail(const app_battery_struct *battery)
             {
                 color = UI_RED;
             }
-            ui_set_label_text_fmt(s_view.battery_detail.percent, "~%u%%", (unsigned)battery->percent);
+            ui_set_label_text_fmt(s_view.battery_detail.percent, "%u", (unsigned)battery->percent);
         }
         else
         {
-            ui_set_label_text(s_view.battery_detail.percent, "--%");
+            ui_set_label_text(s_view.battery_detail.percent, "--");
         }
         ui_set_text_color(s_view.battery_detail.percent, color);
     }
@@ -3979,7 +4072,7 @@ static void set_screen_on(uint8_t screen_on)
         /* 清掉已记录的秒值，并把时钟/数据刷新基准回拨，使亮屏后的首轮UI服务立即刷新。 */
         s_view.watch.last_second = UINT32_MAX;
         s_view.watch.refresh_tick = lv_tick_get() - 1000;
-        s_refresh_tick = lv_tick_get() - UI_REFRESH_MS;
+        s_refresh_tick = lv_tick_get() - UI_SLOW_REFRESH_MS;
         /* 标脏整屏，要求LVGL重绘当前页面。 */
         lv_obj_invalidate(s_screen);
         /* 恢复用户设定的背光亮度。 */
@@ -4190,6 +4283,11 @@ static void ui_timer_cb(lv_timer_t *timer)
     /* 亮屏、无动画且到达UI_REFRESH_MS周期时刷新数据，并更新下一次刷新基准。 */
     if (s_screen_on && !s_transition && lv_tick_elaps(s_refresh_tick) >= UI_REFRESH_MS)
     {
+        if ((s_page == PAGE_AHT21 || s_page == PAGE_WEATHER || s_page == PAGE_DISPLAY) &&
+            lv_tick_elaps(s_refresh_tick) < UI_SLOW_REFRESH_MS)
+        {
+            return;
+        }
         s_refresh_tick = lv_tick_get();
         refresh_data();
     }

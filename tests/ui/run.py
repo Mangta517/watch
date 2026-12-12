@@ -99,9 +99,13 @@ def make_preview(names, titles, columns, filename):
 
 make_preview(["watch", "settings", "settings_scrolled"], ["WATCH / HOME", "APPS / TOP", "APPS / SCROLLED"],
              3, "watch-ui-preview.png")
-make_preview(["heart", "motion", "environment", "aht21", "phone_weather", "bluetooth", "display", "sport_mode"],
-             ["HEART RATE", "MOTION", "BAROMETER", "CLIMATE", "PHONE WEATHER", "BLUETOOTH", "SETTINGS", "SPORT MODE"],
+make_preview(["heart", "motion", "environment", "aht21", "phone_weather", "bluetooth_quiet", "display", "sport_mode"],
+             ["HEART RATE", "COMPASS", "BAROMETER", "CLIMATE", "PHONE WEATHER", "BLUETOOTH", "SETTINGS", "SPORT MODE"],
              4, "watch-ui-details.png")
+make_preview(["watch_midnight", "watch", "watch_measuring", "display_sport", "heart_auto_10min", "heart_history",
+              "phone_weather", "battery_page_live"],
+             ["MIDNIGHT", "LAST HEART RATE", "MEASURING", "SPORT / BLE", "AUTO INTERVAL", "HEART RATE HISTORY",
+              "PHONE WEATHER", "BATTERY"], 4, "watch-ui-optimized.png")
 make_preview(["altitude_history", "heart_history", "compass"],
              ["ALTITUDE HISTORY", "HEART RATE HISTORY", "OV-WATCH COMPASS / +X AXIS"],
              3, "sensor-visualization-preview.png")

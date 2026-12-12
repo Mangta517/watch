@@ -35,6 +35,7 @@ typedef struct
     lv_obj_t *scale;
     lv_obj_t *scale_low;
     lv_chart_series_t *series;
+    uint8_t remaining; /* 最新有效点移出窗口前剩余的采样格数。 */
     uint32_t sample_tick;
     uint32_t sample_period_ms;
 } ui_trend_struct;

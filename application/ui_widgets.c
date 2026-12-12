@@ -366,6 +366,7 @@ void ui_trend_create(ui_trend_struct *trend, lv_obj_t *parent, const char *title
     /* 给图表添加使用主题色的主Y轴数据序列。 */
     trend->series = lv_chart_add_series(trend->chart, lv_color_hex(color), LV_CHART_AXIS_PRIMARY_Y);
     /* 记录采样周期，trend_update据此限速。 */
+    trend->remaining = 0;
     trend->sample_period_ms = sample_ms;
     /* 把上次采样时刻回拨一个周期，使第一次更新立即写入一个点。 */
     trend->sample_tick = lv_tick_get() - sample_ms;
@@ -427,6 +428,23 @@ void ui_trend_update(ui_trend_struct *trend, lv_coord_t value, uint8_t altitude)
     }
     slots = elapsed / trend->sample_period_ms;
     trend->sample_tick += slots * trend->sample_period_ms;
+    /* 空窗口继续计时，避免向LVGL重复写空点。 */
+    if (value != LV_CHART_POINT_NONE)
+    {
+        trend->remaining = UI_TREND_POINTS;
+    }
+    else if (trend->remaining == 0)
+    {
+        return;
+    }
+    else if (slots >= trend->remaining)
+    {
+        trend->remaining = 0;
+    }
+    else
+    {
+        trend->remaining -= slots;
+    }
     /* 熄屏期间没有图表采样，恢复时只为当前这格填入快照。 */
     if (slots >= UI_TREND_POINTS)
     {
@@ -442,8 +460,10 @@ void ui_trend_update(ui_trend_struct *trend, lv_coord_t value, uint8_t altitude)
     }
     /* 把新值压入序列，最旧点被覆盖，最右为最新。 */
     lv_chart_set_next_value(trend->chart, trend->series, value);
-    /* 按新数据重算纵轴范围，心率用固定0..200，海拔按窗口。 */
-    ui_trend_update_range(trend, altitude);
+    if (altitude)
+    {
+        ui_trend_update_range(trend, altitude);
+    }
 }
 
 void ui_set_status(lv_obj_t *obj, uint8_t online)
